@@ -241,12 +241,28 @@ pub struct EffectiveHostSettings {
     pub sources: InheritedSources,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WindowState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f32>,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Workspace {
     #[serde(default = "default_version")]
     pub version: u32,
     #[serde(default = "default_font_size")]
     pub terminal_font_size: f32,
+    #[serde(default)]
+    pub window: WindowState,
     #[serde(default)]
     pub defaults: GroupSettings,
     #[serde(default)]
@@ -272,6 +288,7 @@ impl Default for Workspace {
         Self {
             version: 1,
             terminal_font_size: 14.0,
+            window: WindowState::default(),
             defaults,
             nodes: Vec::new(),
         }

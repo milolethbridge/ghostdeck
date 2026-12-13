@@ -445,14 +445,16 @@ pub fn show_node_editor(
         )
         .show(ctx, |ui| {
             ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
+                const FIELD_W: f32 = 340.0;
                 egui::Grid::new("node_editor_grid")
                     .num_columns(2)
-                    .spacing([12.0, 8.0])
+                    .spacing([14.0, 9.0])
+                    .min_row_height(26.0)
                     .show(ui, |ui| {
                         ui.label(RichText::new("Name").color(theme::TEXT_SECONDARY));
                         ui.add(
                             egui::TextEdit::singleline(&mut editor.name)
-                                .desired_width(320.0)
+                                .desired_width(FIELD_W)
                                 .hint_text(if is_group { "e.g. Production" } else { "e.g. web-01" }),
                         );
                         ui.end_row();
@@ -461,7 +463,7 @@ pub fn show_node_editor(
                             ui.label(RichText::new("Host / IP").color(theme::TEXT_SECONDARY));
                             ui.add(
                                 egui::TextEdit::singleline(&mut editor.hostname)
-                                    .desired_width(320.0)
+                                    .desired_width(FIELD_W)
                                     .font(egui::FontId::monospace(13.0))
                                     .hint_text("10.0.0.10 or server.example.com"),
                             );
@@ -476,7 +478,7 @@ pub fn show_node_editor(
                             .unwrap_or_else(|| "Leave blank to inherit".into());
                         ui.add(
                             egui::TextEdit::singleline(&mut editor.username)
-                                .desired_width(320.0)
+                                .desired_width(FIELD_W)
                                 .hint_text(user_hint),
                         );
                         ui.end_row();
@@ -489,7 +491,7 @@ pub fn show_node_editor(
                             .unwrap_or_else(|| "22 (or blank to inherit)".into());
                         ui.add(
                             egui::TextEdit::singleline(&mut editor.port)
-                                .desired_width(140.0)
+                                .desired_width(160.0)
                                 .hint_text(port_hint),
                         );
                         ui.end_row();
@@ -501,7 +503,7 @@ pub fn show_node_editor(
                             .map(|a| a.label())
                             .unwrap_or("Inherit from parent");
                         egui::ComboBox::from_id_salt("auth_method_combo")
-                            .width(320.0)
+                            .width(FIELD_W)
                             .selected_text(current_label)
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut editor.auth_override, None, "Inherit from parent");
@@ -534,7 +536,6 @@ pub fn show_node_editor(
                                 let pw_hint = if editor.has_saved_password && !editor.clear_saved_password {
                                     "Saved in Windows Credential Manager (type to replace)"
                                 } else if let Some(ref src) = editor.inherited_cred {
-                                    // show inherited hint
                                     if src.is_empty() {
                                         "Optional - stored via Windows DPAPI"
                                     } else {
@@ -544,9 +545,9 @@ pub fn show_node_editor(
                                     "Optional - stored via Windows Credential Manager"
                                 };
                                 let pw_width = if editor.has_saved_password && !editor.clear_saved_password {
-                                    265.0
+                                    FIELD_W - 60.0
                                 } else {
-                                    320.0
+                                    FIELD_W
                                 };
                                 ui.add(
                                     egui::TextEdit::singleline(&mut editor.password_input)
@@ -555,7 +556,11 @@ pub fn show_node_editor(
                                         .hint_text(pw_hint),
                                 );
                                 if editor.has_saved_password && !editor.clear_saved_password {
-                                    if ui.small_button("Clear").clicked() {
+                                    if ui
+                                        .add_sized([54.0, 24.0], egui::Button::new("Clear"))
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
                                         editor.clear_saved_password = true;
                                         editor.password_input.clear();
                                     }
@@ -575,10 +580,14 @@ pub fn show_node_editor(
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut editor.identity_file)
-                                    .desired_width(250.0)
+                                    .desired_width(FIELD_W - 72.0)
                                     .hint_text(r"Optional e.g. C:\Users\...\.ssh\id_ed25519"),
                             );
-                            if ui.small_button("Browse").clicked() {
+                            if ui
+                                .add_sized([66.0, 24.0], egui::Button::new("Browse"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
                                 if let Some(p) = rfd::FileDialog::new().pick_file() {
                                     editor.identity_file = p.to_string_lossy().into_owned();
                                 }
@@ -587,39 +596,37 @@ pub fn show_node_editor(
                         ui.end_row();
 
                         ui.label(RichText::new("Jump Host").color(theme::TEXT_SECONDARY));
-                        ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
                             let jump_hint = editor
                                 .inherited_jump
                                 .as_ref()
                                 .map(|(j, src)| format!("{j} (inherited from {src})"))
                                 .unwrap_or_else(|| "Bastion name or user@bastion:22".into());
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut editor.jump_host)
-                                        .desired_width(230.0)
-                                        .hint_text(jump_hint),
-                                );
-                                egui::ComboBox::from_id_salt("jump_host_picker")
-                                    .width(80.0)
-                                    .selected_text("Pick")
-                                    .show_ui(ui, |ui| {
-                                        if ui.selectable_label(false, "(None)").clicked() {
-                                            editor.jump_host.clear();
+                            ui.add(
+                                egui::TextEdit::singleline(&mut editor.jump_host)
+                                    .desired_width(FIELD_W - 86.0)
+                                    .hint_text(jump_hint),
+                            );
+                            egui::ComboBox::from_id_salt("jump_host_picker")
+                                .width(80.0)
+                                .selected_text("Pick")
+                                .show_ui(ui, |ui| {
+                                    if ui.selectable_label(false, "(None)").clicked() {
+                                        editor.jump_host.clear();
+                                    }
+                                    for (hid, hname) in &host_names {
+                                        if ui.selectable_label(false, hname).clicked() {
+                                            editor.jump_host = hid.to_string();
                                         }
-                                        for (hid, hname) in &host_names {
-                                            if ui.selectable_label(false, hname).clicked() {
-                                                editor.jump_host = hid.to_string();
-                                            }
-                                        }
-                                    });
-                            });
+                                    }
+                                });
                         });
                         ui.end_row();
 
                         ui.label(RichText::new("Startup Cmd").color(theme::TEXT_SECONDARY));
                         ui.add(
                             egui::TextEdit::singleline(&mut editor.startup_command)
-                                .desired_width(320.0)
+                                .desired_width(FIELD_W)
                                 .font(egui::FontId::monospace(12.5))
                                 .hint_text("Optional command run on connect (e.g. tmux attach)"),
                         );
@@ -1000,6 +1007,93 @@ pub fn show_session_prompts(
     }
 
     false
+}
+
+/// Modal warning before closing the app while SSH sessions are still connected.
+/// Returns `Some(true)` to disconnect and quit, `Some(false)` to stay open, or `None` while waiting.
+pub fn show_exit_confirm_modal(
+    ctx: &egui::Context,
+    active_sessions: &[String],
+) -> Option<bool> {
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        return Some(false);
+    }
+
+    let mut decision = None;
+    paint_modal_scrim(ctx, "exit_confirm_scrim");
+    egui::Window::new("Disconnect Active Sessions?")
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(430.0, 180.0))
+        .frame(
+            egui::Frame::window(&ctx.style_of(egui::Theme::Dark))
+                .fill(theme::BG_ELEVATED)
+                .stroke(Stroke::new(1.0, theme::STATUS_AMBER))
+                .corner_radius(10)
+                .inner_margin(18.0),
+        )
+        .show(ctx, |ui| {
+            let count = active_sessions.len();
+            let noun = if count == 1 { "session" } else { "sessions" };
+            ui.label(
+                RichText::new(format!(
+                    "You have {count} active SSH {noun}. Closing GhostDeck will disconnect all open connections."
+                ))
+                .color(theme::TEXT_PRIMARY)
+                .size(13.0),
+            );
+            ui.add_space(8.0);
+            let preview: Vec<&str> = active_sessions.iter().take(4).map(|s| s.as_str()).collect();
+            let suffix = if count > 4 {
+                format!(" (+{} more)", count - 4)
+            } else {
+                String::new()
+            };
+            egui::Frame::new()
+                .fill(theme::BG_INPUT)
+                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!("{}{suffix}", preview.join(", ")))
+                            .monospace()
+                            .size(11.5)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                });
+
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let quit_btn = egui::Button::new(
+                        RichText::new("Disconnect & Quit").color(Color32::WHITE),
+                    )
+                    .fill(theme::CLOSE_HOVER_BG)
+                    .stroke(Stroke::NONE);
+                    if ui
+                        .add_sized([140.0, 28.0], quit_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                        || ui.input(|i| i.key_pressed(Key::Enter))
+                    {
+                        decision = Some(true);
+                    }
+                    if ui
+                        .add_sized([92.0, 28.0], egui::Button::new("Stay Open"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        decision = Some(false);
+                    }
+                });
+            });
+        });
+
+    decision
 }
 
 fn paint_modal_scrim(ctx: &egui::Context, id: &'static str) {

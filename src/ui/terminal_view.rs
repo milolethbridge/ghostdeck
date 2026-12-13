@@ -86,12 +86,15 @@ pub fn show_terminal_pane(
 
     let clicked = response.clicked() || response.drag_started();
     let font_id = FontId::monospace(font_size);
+    let bold_font_id = FontId::new(font_size, egui::FontFamily::Name("mono_bold".into()));
+    let ppp = ui.ctx().pixels_per_point().max(1.0);
+    let snap_px = |v: f32| (v * ppp).round() / ppp;
 
-    // Measure exact monospace cell dimensions
+    // Measure exact pixel-snapped monospace cell dimensions for razor-sharp glyphs
     let (cell_w, cell_h) = ui.fonts_mut(|f| {
-        let w = f.glyph_width(&font_id, 'W').max(6.0);
-        let h = f.row_height(&font_id).max(12.0);
-        (w, (h * 1.12).ceil())
+        let w = snap_px(f.glyph_width(&font_id, 'W').max(6.0));
+        let h = snap_px((f.row_height(&font_id).max(12.0) * 1.14).ceil());
+        (w, h)
     });
 
     let pad_x = 10.0;
@@ -141,7 +144,7 @@ pub fn show_terminal_pane(
         term.snapshot()
     };
 
-    let origin = Pos2::new(rect.left() + pad_x, rect.top() + pad_y);
+    let origin = Pos2::new(snap_px(rect.left() + pad_x), snap_px(rect.top() + pad_y));
 
     // Mouse selection handling
     let pos_to_cell = |pos: Pos2| -> (usize, usize) {
@@ -432,23 +435,18 @@ pub fn show_terminal_pane(
             }
 
             if run_text.bytes().any(|b| b != b' ') {
+                let draw_font = if cell.bold {
+                    bold_font_id.clone()
+                } else {
+                    font_id.clone()
+                };
                 painter.text(
-                    Pos2::new(x, y + 1.0),
+                    Pos2::new(snap_px(x), snap_px(y + 1.0)),
                     Align2::LEFT_TOP,
                     &run_text,
-                    font_id.clone(),
+                    draw_font,
                     fg,
                 );
-                // Crisp faux-bold stroke pass for bold cells
-                if cell.bold {
-                    painter.text(
-                        Pos2::new(x + 0.55, y + 1.0),
-                        Align2::LEFT_TOP,
-                        &run_text,
-                        font_id.clone(),
-                        fg,
-                    );
-                }
             }
 
             if cell.underline {

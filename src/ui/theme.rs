@@ -53,6 +53,9 @@ pub fn apply_theme(ctx: &egui::Context) {
     let mut visuals = Visuals::dark();
 
     visuals.dark_mode = true;
+    // Crisp, pixel-aligned Windows typography: keep hinting on and disable blurry subpixel binning
+    visuals.text_options.font_hinting = true;
+    visuals.text_options.subpixel_binning = false;
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.panel_fill = BG_CANVAS;
     visuals.window_fill = BG_ELEVATED;
@@ -90,23 +93,25 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.active.corner_radius = CornerRadius::same(5);
 
     style.visuals = visuals;
-    style.spacing.item_spacing = egui::vec2(6.0, 5.0);
-    style.spacing.button_padding = egui::vec2(8.0, 4.0);
+    style.spacing.item_spacing = egui::vec2(6.0, 6.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.indent = 14.0;
     style.spacing.scroll.bar_width = 6.0;
     style.spacing.scroll.floating = true;
 
     ctx.set_theme(egui::Theme::Dark);
     ctx.set_style_of(egui::Theme::Dark, style);
+    ctx.tessellation_options_mut(|o| {
+        o.round_text_to_pixels = true;
+    });
 }
 
 fn load_windows_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
-    // Prefer Cascadia Mono / JetBrains Mono / Consolas for razor-sharp terminal rendering
+    // Monospace regular (prefer Cascadia Mono -> Consolas)
     let mono_candidates = [
         r"C:\Windows\Fonts\CascadiaMono.ttf",
-        r"C:\Windows\Fonts\CaskaydiaCoveNerdFontMono-Regular.ttf",
         r"C:\Windows\Fonts\consola.ttf",
     ];
     for path in mono_candidates {
@@ -123,10 +128,30 @@ fn load_windows_fonts(ctx: &egui::Context) {
         }
     }
 
-    // Prefer Segoe UI Variable / Segoe UI for native Windows 11 chrome typography
+    // Real bold monospace font (avoids fuzzy faux-bold double-drawing in terminal cells)
+    let mono_bold_candidates = [
+        r"C:\Windows\Fonts\consolab.ttf",
+        r"C:\Windows\Fonts\CascadiaMono.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+    ];
+    for path in mono_bold_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "ghostdeck_mono_bold".to_owned(),
+                FontData::from_owned(bytes).into(),
+            );
+            fonts.families.insert(
+                FontFamily::Name("mono_bold".into()),
+                vec!["ghostdeck_mono_bold".to_owned()],
+            );
+            break;
+        }
+    }
+
+    // Prefer static Segoe UI over variable SegUIVar for sharper hinting on Windows
     let ui_candidates = [
-        r"C:\Windows\Fonts\SegUIVar.ttf",
         r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\SegUIVar.ttf",
     ];
     for path in ui_candidates {
         if let Ok(bytes) = std::fs::read(path) {

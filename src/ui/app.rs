@@ -13,7 +13,7 @@ use crate::ssh::{SessionHandle, SessionStatus, SshManager};
 use crate::ui::drawers::{DrawerUiState, show_sftp_drawer, show_tunnels_drawer};
 use crate::ui::modals::{
     AuthPromptUiState, CommandPaletteState, NodeEditorState, PaletteAction, show_command_palette,
-    show_node_editor, show_session_prompts,
+    show_exit_confirm_modal, show_node_editor, show_session_prompts,
 };
 use crate::ui::panes::{PaneNode, SplitAxis, WorkspaceTab};
 use crate::ui::terminal_view::{TerminalViewState, show_terminal_pane};
@@ -51,13 +51,14 @@ pub struct GhostDeckApp {
     palette: CommandPaletteState,
     editor: Option<NodeEditorState>,
     auth_ui: AuthPromptUiState,
+    confirm_exit_open: bool,
+    confirmed_exit: bool,
     toast: Option<(String, f64)>,
 }
 
 impl GhostDeckApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, workspace: Workspace) -> Self {
         theme::apply_theme(&cc.egui_ctx);
-        let workspace = Workspace::load_or_default();
         let ssh = SshManager::new().expect("failed to initialize Tokio SSH runtime");
 
         Self {
@@ -74,8 +75,50 @@ impl GhostDeckApp {
             palette: CommandPaletteState::default(),
             editor: None,
             auth_ui: AuthPromptUiState::default(),
+            confirm_exit_open: false,
+            confirmed_exit: false,
             toast: None,
         }
+    }
+
+    fn active_session_names(&self) -> Vec<String> {
+        self.sessions
+            .values()
+            .filter_map(|s| {
+                let st = s.state.lock().ok()?;
+                match st.status {
+                    SessionStatus::Connected
+                    | SessionStatus::Connecting(_)
+                    | SessionStatus::AwaitingHostKey
+                    | SessionStatus::AwaitingAuth => Some(s.display_name.clone()),
+                    SessionStatus::Disconnected(_) | SessionStatus::Error(_) => None,
+                }
+            })
+            .collect()
+    }
+
+    fn capture_window_state(&mut self, ctx: &egui::Context) {
+        ctx.input(|i| {
+            let vp = i.viewport();
+            let minimized = vp.minimized.unwrap_or(false);
+            if minimized {
+                return;
+            }
+            let maximized = vp.maximized.unwrap_or(false);
+            self.workspace.window.maximized = maximized;
+            if !maximized {
+                if let Some(outer) = vp.outer_rect {
+                    self.workspace.window.x = Some(outer.min.x);
+                    self.workspace.window.y = Some(outer.min.y);
+                }
+                if let Some(inner) = vp.inner_rect {
+                    if inner.width() >= 400.0 && inner.height() >= 300.0 {
+                        self.workspace.window.width = Some(inner.width());
+                        self.workspace.window.height = Some(inner.height());
+                    }
+                }
+            }
+        });
     }
 
     fn set_toast(&mut self, ctx: &egui::Context, msg: impl Into<String>) {
@@ -476,22 +519,24 @@ impl GhostDeckApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
 
-                        // Close button (Windows 11 crimson hover)
-                        if window_caption_button(ui, "×", 16.0, true, "Close") {
+                        // Close button (Windows 11 crimson hover, vector glyph)
+                        if window_caption_button(ui, WindowBtnKind::Close, "Close") {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
-                        // Maximise / Restore button
+                        // Maximise / Restore button (vector glyph)
                         if window_caption_button(
                             ui,
-                            if is_maximized { "❐" } else { "☐" },
-                            12.0,
-                            false,
+                            if is_maximized {
+                                WindowBtnKind::Restore
+                            } else {
+                                WindowBtnKind::Maximize
+                            },
                             if is_maximized { "Restore" } else { "Maximise" },
                         ) {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
                         }
-                        // Minimise button
-                        if window_caption_button(ui, "─", 12.0, false, "Minimise") {
+                        // Minimise button (vector glyph)
+                        if window_caption_button(ui, WindowBtnKind::Minimize, "Minimise") {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
 
@@ -584,16 +629,28 @@ impl GhostDeckApp {
                 );
                 ui.add_space(6.0);
 
-                // Action row
+                // Action row - 3 equal-width buttons spanning the full sidebar width
                 ui.horizontal(|ui| {
-                    if ui.small_button("+ Host").clicked() {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let btn_w = ((ui.available_width() - 12.0) / 3.0).max(52.0);
+                    let btn_h = 26.0;
+                    if ui
+                        .add_sized([btn_w, btn_h], egui::Button::new(RichText::new("+ Host").size(12.0)))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         action = Some(SidebarAction::NewHostIn(None));
                     }
-                    if ui.small_button("+ Group").clicked() {
+                    if ui
+                        .add_sized([btn_w, btn_h], egui::Button::new(RichText::new("+ Group").size(12.0)))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         action = Some(SidebarAction::NewGroupIn(None));
                     }
                     if ui
-                        .small_button("Import")
+                        .add_sized([btn_w, btn_h], egui::Button::new(RichText::new("Import").size(12.0)))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text("Import hosts from ~/.ssh/config")
                         .clicked()
                     {
@@ -736,39 +793,62 @@ impl GhostDeckApp {
                     ui.add_space(20.0);
 
                     ui.horizontal(|ui| {
-                        let total_btn_w = 390.0;
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let total_btn_w = 158.0 + 108.0 + 148.0 + 16.0;
                         let pad = ((ui.available_width() - total_btn_w) * 0.5).max(0.0);
                         ui.add_space(pad);
-                        if ui.button("Quick Connect (Ctrl+K)").clicked() {
+                        if ui
+                            .add_sized(
+                                [158.0, 30.0],
+                                egui::Button::new(RichText::new("Quick Connect (Ctrl+K)").size(12.5)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             self.palette.open = true;
                             self.palette.query.clear();
                             self.palette.just_opened = true;
                             ctx.request_repaint();
                         }
-                        if ui.button("+ New Host").clicked() {
+                        if ui
+                            .add_sized(
+                                [108.0, 30.0],
+                                egui::Button::new(RichText::new("+ New Host").size(12.5)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             self.editor = Some(NodeEditorState::new_host(None));
                             ctx.request_repaint();
                         }
-                        if ui.button("Import ~/.ssh/config").clicked() {
+                        if ui
+                            .add_sized(
+                                [148.0, 30.0],
+                                egui::Button::new(RichText::new("Import ~/.ssh/config").size(12.5)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             self.import_ssh_config(&ctx);
                         }
                     });
 
-                    ui.add_space(26.0);
+                    ui.add_space(24.0);
                     ui.horizontal(|ui| {
-                        let card_w = 410.0;
+                        let card_w = 430.0;
                         let pad = ((ui.available_width() - card_w) * 0.5).max(0.0);
                         ui.add_space(pad);
                         egui::Frame::new()
                             .fill(theme::BG_SIDEBAR)
                             .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                             .corner_radius(8)
-                            .inner_margin(Margin::symmetric(18, 12))
+                            .inner_margin(Margin::symmetric(18, 14))
                             .show(ui, |ui| {
                                 ui.set_min_width(card_w - 36.0);
                                 egui::Grid::new("shortcuts_hint")
                                     .num_columns(2)
-                                    .spacing([20.0, 5.0])
+                                    .spacing([18.0, 8.0])
+                                    .min_row_height(22.0)
                                     .show(ui, |ui| {
                                         for (k, v) in [
                                             ("Ctrl+K", "Quick connect / command palette"),
@@ -777,15 +857,22 @@ impl GhostDeckApp {
                                             ("Ctrl+Shift+C / V", "Copy selection / bracketed paste"),
                                             ("Ctrl + / -", "Zoom terminal font"),
                                         ] {
-                                            ui.label(
-                                                RichText::new(k)
-                                                    .monospace()
-                                                    .size(11.5)
-                                                    .color(theme::STATUS_CYAN),
-                                            );
+                                            egui::Frame::new()
+                                                .fill(theme::BG_INPUT)
+                                                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                                                .corner_radius(4)
+                                                .inner_margin(Margin::symmetric(7, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(k)
+                                                            .monospace()
+                                                            .size(11.0)
+                                                            .color(theme::STATUS_CYAN),
+                                                    );
+                                                });
                                             ui.label(
                                                 RichText::new(v)
-                                                    .size(11.5)
+                                                    .size(12.0)
                                                     .color(theme::TEXT_SECONDARY),
                                             );
                                             ui.end_row();
@@ -818,6 +905,20 @@ impl GhostDeckApp {
 impl eframe::App for GhostDeckApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.capture_window_state(&ctx);
+
+        // Intercept window close (titlebar X, Alt+F4, taskbar close) if active SSH sessions are open
+        if ctx.input(|i| i.viewport().close_requested()) && !self.confirmed_exit {
+            let active = self.active_session_names();
+            if !active.is_empty() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.confirm_exit_open = true;
+                ctx.request_repaint();
+            } else {
+                let _ = self.workspace.save();
+            }
+        }
+
         self.handle_global_shortcuts(&ctx);
 
         let all_sessions: Vec<Arc<SessionHandle>> = self.sessions.values().cloned().collect();
@@ -825,7 +926,8 @@ impl eframe::App for GhostDeckApp {
             let st = s.state.lock().unwrap();
             st.host_key_prompt.is_some() || st.password_prompt.is_some()
         });
-        let modal_open = has_session_prompt || self.palette.open || self.editor.is_some();
+        let modal_open =
+            has_session_prompt || self.palette.open || self.editor.is_some() || self.confirm_exit_open;
 
         // Render base workspace panels first so modals triggered by panel clicks appear on the same frame
         self.render_top_bar(ui);
@@ -859,6 +961,23 @@ impl eframe::App for GhostDeckApp {
             }
         }
 
+        if self.confirm_exit_open {
+            let active = self.active_session_names();
+            if active.is_empty() {
+                self.confirm_exit_open = false;
+            } else if let Some(confirm) = show_exit_confirm_modal(&ctx, &active) {
+                self.confirm_exit_open = false;
+                if confirm {
+                    for sess in self.sessions.values() {
+                        sess.disconnect();
+                    }
+                    let _ = self.workspace.save();
+                    self.confirmed_exit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
         // Transient status toast
         if let Some((ref msg, until)) = self.toast {
             if ctx.input(|i| i.time) < until {
@@ -878,6 +997,10 @@ impl eframe::App for GhostDeckApp {
                 self.toast = None;
             }
         }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = self.workspace.save();
     }
 }
 
@@ -1423,17 +1546,20 @@ fn subtle_pill_button(ui: &mut egui::Ui, label: &str, active: bool, tooltip: &st
     resp.clicked()
 }
 
-fn window_caption_button(
-    ui: &mut egui::Ui,
-    glyph: &str,
-    size: f32,
-    is_close: bool,
-    tooltip: &str,
-) -> bool {
+#[derive(Clone, Copy)]
+enum WindowBtnKind {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+fn window_caption_button(ui: &mut egui::Ui, kind: WindowBtnKind, tooltip: &str) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(46.0, 40.0), Sense::click());
     let resp = resp
         .on_hover_text(tooltip)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let is_close = matches!(kind, WindowBtnKind::Close);
     if resp.hovered() {
         let bg = if is_close {
             theme::CLOSE_HOVER_BG
@@ -1442,17 +1568,70 @@ fn window_caption_button(
         };
         ui.painter().rect_filled(rect, 0.0, bg);
     }
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        glyph,
-        egui::FontId::proportional(size),
-        if resp.hovered() {
-            Color32::WHITE
-        } else {
-            theme::TEXT_SECONDARY
-        },
-    );
+
+    // Pixel-aligned crisp vector window icons (zero Unicode font baseline drift)
+    let stroke_color = if resp.hovered() {
+        Color32::WHITE
+    } else {
+        theme::TEXT_SECONDARY
+    };
+    let stroke = Stroke::new(1.15, stroke_color);
+    let c = rect.center();
+    let cx = c.x.round();
+    let cy = c.y.round();
+    let painter = ui.painter();
+
+    match kind {
+        WindowBtnKind::Minimize => {
+            painter.line_segment(
+                [egui::Pos2::new(cx - 5.0, cy), egui::Pos2::new(cx + 5.0, cy)],
+                stroke,
+            );
+        }
+        WindowBtnKind::Maximize => {
+            let box_rect = egui::Rect::from_center_size(egui::Pos2::new(cx, cy), Vec2::splat(10.0));
+            painter.rect_stroke(box_rect, 0.5, stroke, egui::StrokeKind::Inside);
+        }
+        WindowBtnKind::Restore => {
+            let front = egui::Rect::from_min_size(
+                egui::Pos2::new(cx - 5.0, cy - 3.0),
+                Vec2::splat(8.0),
+            );
+            painter.rect_stroke(front, 0.5, stroke, egui::StrokeKind::Inside);
+            // Back offset top-right corner
+            painter.line_segment(
+                [
+                    egui::Pos2::new(cx - 2.0, cy - 5.0),
+                    egui::Pos2::new(cx + 5.0, cy - 5.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::Pos2::new(cx + 5.0, cy - 5.0),
+                    egui::Pos2::new(cx + 5.0, cy + 2.0),
+                ],
+                stroke,
+            );
+        }
+        WindowBtnKind::Close => {
+            painter.line_segment(
+                [
+                    egui::Pos2::new(cx - 4.5, cy - 4.5),
+                    egui::Pos2::new(cx + 4.5, cy + 4.5),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::Pos2::new(cx + 4.5, cy - 4.5),
+                    egui::Pos2::new(cx - 4.5, cy + 4.5),
+                ],
+                stroke,
+            );
+        }
+    }
+
     resp.clicked()
 }
 

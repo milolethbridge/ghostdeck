@@ -13,20 +13,33 @@ fn main() -> eframe::Result<()> {
         .with_env_filter(EnvFilter::from_default_env().add_directive("ghostdeck=info".parse().unwrap()))
         .init();
 
+    let workspace = model::Workspace::load_or_default();
+    let w = workspace.window.width.unwrap_or(1360.0).clamp(800.0, 3840.0);
+    let h = workspace.window.height.unwrap_or(840.0).clamp(520.0, 2160.0);
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("GhostDeck")
+        .with_decorations(false)
+        .with_icon(build_app_icon())
+        .with_inner_size([w, h])
+        .with_min_inner_size([800.0, 520.0])
+        .with_maximized(workspace.window.maximized);
+
+    if let (Some(x), Some(y)) = (workspace.window.x, workspace.window.y) {
+        if (-3840.0..=7680.0).contains(&x) && (-2160.0..=4320.0).contains(&y) {
+            viewport = viewport.with_position([x, y]);
+        }
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("GhostDeck")
-            .with_decorations(false)
-            .with_icon(build_app_icon())
-            .with_inner_size([1360.0, 840.0])
-            .with_min_inner_size([800.0, 520.0]),
+        viewport,
         ..Default::default()
     };
 
     eframe::run_native(
         "GhostDeck",
         native_options,
-        Box::new(|cc| Ok(Box::new(ui::GhostDeckApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(ui::GhostDeckApp::new(cc, workspace)))),
     )
 }
 
