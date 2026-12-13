@@ -3,6 +3,7 @@
 use std::ffi::{c_char, c_int, c_void};
 use std::mem::size_of;
 use std::ptr;
+use std::sync::Arc;
 
 use super::ffi::*;
 
@@ -244,7 +245,7 @@ pub struct GhosttyTerm {
     default_bg: Rgb,
     default_cursor: Rgb,
     dirty: bool,
-    cached_snapshot: Option<TerminalSnapshot>,
+    cached_snapshot: Option<Arc<TerminalSnapshot>>,
 }
 
 // libghostty-vt handles are single-threaded per instance, and GhosttyTerm is always guarded by Mutex.
@@ -613,17 +614,17 @@ impl GhosttyTerm {
         &self.callbacks.title
     }
 
-    /// Return a fresh or cached snapshot of the rendered terminal viewport.
-    pub fn snapshot(&mut self) -> TerminalSnapshot {
+    /// Return a fresh or cached snapshot of the rendered terminal viewport (O(1) Arc clone when clean).
+    pub fn snapshot(&mut self) -> Arc<TerminalSnapshot> {
         if !self.dirty {
             if let Some(ref cached) = self.cached_snapshot {
-                return cached.clone();
+                return Arc::clone(cached);
             }
         }
 
-        let snap = self.build_snapshot();
+        let snap = Arc::new(self.build_snapshot());
         self.dirty = false;
-        self.cached_snapshot = Some(snap.clone());
+        self.cached_snapshot = Some(Arc::clone(&snap));
         snap
     }
 

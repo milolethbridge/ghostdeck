@@ -121,6 +121,7 @@ pub fn show_command_palette(
                         .corner_radius(5)
                         .inner_margin(egui::Margin::symmetric(8, 6))
                         .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(name).strong().color(theme::TEXT_PRIMARY));
                                 ui.label(
@@ -144,8 +145,12 @@ pub fn show_command_palette(
                             });
                         })
                         .response
-                        .interact(egui::Sense::click());
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
 
+                    if resp.hovered() {
+                        palette.selected_idx = idx;
+                    }
                     if resp.clicked() || (enter_pressed && is_sel) {
                         action = Some(PaletteAction::ConnectHost(*id));
                         palette.open = false;
@@ -166,6 +171,7 @@ pub fn show_command_palette(
                         .corner_radius(5)
                         .inner_margin(egui::Margin::symmetric(8, 6))
                         .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("Quick connect:")
@@ -180,8 +186,12 @@ pub fn show_command_palette(
                             });
                         })
                         .response
-                        .interact(egui::Sense::click());
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
 
+                    if resp.hovered() {
+                        palette.selected_idx = adhoc_idx;
+                    }
                     if resp.clicked() || (enter_pressed && is_sel) {
                         action = Some(PaletteAction::QuickConnect(palette.query.trim().to_string()));
                         palette.open = false;

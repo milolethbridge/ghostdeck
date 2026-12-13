@@ -1,6 +1,7 @@
 //! GPU-accelerated terminal canvas rendering directly from `libghostty-vt` snapshots.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use egui::{
     Align2, Color32, Event, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
@@ -53,6 +54,9 @@ impl GridSelection {
 pub struct TerminalViewState {
     pub selection: GridSelection,
     pub dragging: bool,
+    pub applied_size: (u16, u16),
+    /// Debounced resize target: (cols, rows, cell_w_px, cell_h_px, last_seen_time)
+    pub pending_resize: Option<(u16, u16, u32, u32, f64)>,
 }
 
 fn to_color32(rgb: Rgb) -> Color32 {
@@ -96,12 +100,43 @@ pub fn show_terminal_pane(
     let inner_h = (rect.height() - pad_y * 2.0).max(cell_h * 4.0);
     let target_cols = (inner_w / cell_w).floor().clamp(10.0, 500.0) as u16;
     let target_rows = (inner_h / cell_h).floor().clamp(4.0, 200.0) as u16;
+    let now = ui.ctx().input(|i| i.time);
 
-    // Resize libghostty-vt & notify remote PTY if dimensions changed
-    let snapshot: TerminalSnapshot = {
+    // Debounce libghostty-vt reflow & remote SSH PTY window_change during active window resize
+    // so dragging the window edge stays silky-smooth without flooding the remote shell.
+    let should_apply_resize = if view_state.applied_size == (0, 0) {
+        true
+    } else if (target_cols, target_rows) != view_state.applied_size {
+        match view_state.pending_resize {
+            Some((pc, pr, _, _, since)) if pc == target_cols && pr == target_rows => {
+                if now - since >= 0.065 {
+                    true
+                } else {
+                    ui.ctx().request_repaint_after(Duration::from_millis(25));
+                    false
+                }
+            }
+            _ => {
+                view_state.pending_resize =
+                    Some((target_cols, target_rows, cell_w as u32, cell_h as u32, now));
+                ui.ctx().request_repaint_after(Duration::from_millis(70));
+                false
+            }
+        }
+    } else {
+        view_state.pending_resize = None;
+        false
+    };
+
+    // O(1) Arc snapshot when clean; resize + notify remote PTY only when debounced size settles
+    let snapshot: Arc<TerminalSnapshot> = {
         let mut term = session.terminal.lock().unwrap();
-        if term.resize(target_cols, target_rows, cell_w as u32, cell_h as u32) {
-            session.resize(target_cols, target_rows);
+        if should_apply_resize {
+            view_state.applied_size = (target_cols, target_rows);
+            view_state.pending_resize = None;
+            if term.resize(target_cols, target_rows, cell_w as u32, cell_h as u32) {
+                session.resize(target_cols, target_rows);
+            }
         }
         term.snapshot()
     };

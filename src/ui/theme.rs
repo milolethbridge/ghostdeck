@@ -8,6 +8,7 @@ pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x14, 0x18, 0x22);
 pub const BG_INPUT: Color32 = Color32::from_rgb(0x10, 0x13, 0x1B);
 pub const BG_HOVER: Color32 = Color32::from_rgb(0x1B, 0x20, 0x2D);
 pub const BG_SELECTED: Color32 = Color32::from_rgb(0x1F, 0x27, 0x3B);
+pub const CLOSE_HOVER_BG: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
 
 pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x21, 0x26, 0x34);
 pub const BORDER_STRONG: Color32 = Color32::from_rgb(0x31, 0x38, 0x4C);

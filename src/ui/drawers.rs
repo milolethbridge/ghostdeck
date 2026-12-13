@@ -150,62 +150,83 @@ pub fn show_sftp_drawer(ui: &mut Ui, session: &Arc<SessionHandle>, state: &mut D
 
     ScrollArea::vertical().id_salt("sftp_file_list").show(ui, |ui| {
         for entry in &entries {
-            ui.horizontal(|ui| {
-                let tag = if entry.is_dir {
-                    RichText::new("DIR").monospace().size(10.0).color(theme::STATUS_CYAN)
-                } else if entry.is_symlink {
-                    RichText::new("LNK").monospace().size(10.0).color(theme::STATUS_AMBER)
-                } else {
-                    RichText::new("   ").monospace().size(10.0).color(theme::TEXT_MUTED)
-                };
-                ui.label(tag);
+            let row_resp = egui::Frame::new()
+                .corner_radius(4)
+                .inner_margin(egui::Margin::symmetric(4, 2))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let tag = if entry.is_dir {
+                            RichText::new("DIR").monospace().size(10.0).color(theme::STATUS_CYAN)
+                        } else if entry.is_symlink {
+                            RichText::new("LNK").monospace().size(10.0).color(theme::STATUS_AMBER)
+                        } else {
+                            RichText::new("   ").monospace().size(10.0).color(theme::TEXT_MUTED)
+                        };
+                        ui.label(tag);
 
-                let name_color = if entry.is_dir {
-                    theme::TEXT_PRIMARY
-                } else {
-                    theme::TEXT_SECONDARY
-                };
-                let clicked = ui
-                    .selectable_label(false, RichText::new(&entry.name).color(name_color).size(12.5))
-                    .on_hover_text(format!("{}  {}", entry.permissions, entry.path))
-                    .clicked();
+                        let name_color = if entry.is_dir {
+                            theme::TEXT_PRIMARY
+                        } else {
+                            theme::TEXT_SECONDARY
+                        };
+                        let clicked = ui
+                            .selectable_label(false, RichText::new(&entry.name).color(name_color).size(12.5))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("{}  {}", entry.permissions, entry.path))
+                            .clicked();
 
-                if clicked && entry.is_dir {
-                    state.sftp_path_input = entry.path.clone();
-                    let _ = session.cmd_tx.send(SessionCmd::SftpList(entry.path.clone()));
-                }
+                        if clicked && entry.is_dir {
+                            state.sftp_path_input = entry.path.clone();
+                            let _ = session.cmd_tx.send(SessionCmd::SftpList(entry.path.clone()));
+                        }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button(RichText::new("x").color(theme::STATUS_RED))
-                        .on_hover_text("Delete")
-                        .clicked()
-                    {
-                        let _ = session.cmd_tx.send(SessionCmd::SftpDelete {
-                            path: entry.path.clone(),
-                            is_dir: entry.is_dir,
-                        });
-                    }
-                    if !entry.is_dir {
-                        if ui.small_button("Get").on_hover_text("Download file").clicked() {
-                            if let Some(save_path) =
-                                rfd::FileDialog::new().set_file_name(&entry.name).save_file()
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button(RichText::new("x").color(theme::STATUS_RED))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Delete")
+                                .clicked()
                             {
-                                let _ = session.cmd_tx.send(SessionCmd::SftpDownload {
-                                    remote_path: entry.path.clone(),
-                                    local_path: save_path,
+                                let _ = session.cmd_tx.send(SessionCmd::SftpDelete {
+                                    path: entry.path.clone(),
+                                    is_dir: entry.is_dir,
                                 });
                             }
-                        }
-                        ui.label(
-                            RichText::new(format_file_size(entry.size))
-                                .monospace()
-                                .size(11.0)
-                                .color(theme::TEXT_MUTED),
-                        );
-                    }
-                });
-            });
+                            if !entry.is_dir {
+                                if ui
+                                    .small_button("Get")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Download file")
+                                    .clicked()
+                                {
+                                    if let Some(save_path) =
+                                        rfd::FileDialog::new().set_file_name(&entry.name).save_file()
+                                    {
+                                        let _ = session.cmd_tx.send(SessionCmd::SftpDownload {
+                                            remote_path: entry.path.clone(),
+                                            local_path: save_path,
+                                        });
+                                    }
+                                }
+                                ui.label(
+                                    RichText::new(format_file_size(entry.size))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            }
+                        });
+                    });
+                })
+                .response;
+            if row_resp.hovered() {
+                ui.painter().rect_stroke(
+                    row_resp.rect,
+                    4.0,
+                    egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+                    egui::StrokeKind::Inside,
+                );
+            }
         }
     });
 }

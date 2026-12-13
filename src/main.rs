@@ -16,6 +16,7 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("GhostDeck")
+            .with_decorations(false)
             .with_icon(build_app_icon())
             .with_inner_size([1360.0, 840.0])
             .with_min_inner_size([800.0, 520.0]),

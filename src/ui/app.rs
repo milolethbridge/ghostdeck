@@ -239,118 +239,219 @@ impl GhostDeckApp {
     }
 
     fn render_top_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+
         egui::Panel::top("top_tab_bar")
-            .exact_size(38.0)
+            .exact_size(40.0)
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG_SIDEBAR)
                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                    .inner_margin(Margin::symmetric(8, 5)),
+                    .inner_margin(Margin {
+                        left: 10,
+                        right: 0,
+                        top: 0,
+                        bottom: 0,
+                    }),
             )
             .show(ui, |ui| {
+                let bar_rect = ui.max_rect();
+
+                // Reserve right-side native window controls (Min / Max / Close = 3 * 46px = 138px)
+                let win_ctrl_w = 138.0;
+                let has_session = self.focused_session().is_some();
+                let utils_w = if has_session { 188.0 } else { 74.0 };
+                let right_reserved = win_ctrl_w + utils_w + 12.0;
+
                 ui.horizontal_centered(|ui| {
-                    // Sidebar toggle
-                    let sb_btn = egui::Button::new(
-                        RichText::new(if self.sidebar_open { "◧" } else { "☰" })
-                            .size(14.0)
-                            .color(theme::TEXT_SECONDARY),
-                    )
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::NONE);
-                    if ui
-                        .add(sb_btn)
-                        .on_hover_text("Toggle Sidebar (Ctrl+B)")
-                        .clicked()
-                    {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+
+                    // Sidebar toggle with subtle hover highlight
+                    if icon_pill_button(
+                        ui,
+                        if self.sidebar_open { "◧" } else { "☰" },
+                        14.0,
+                        "Toggle Sidebar (Ctrl+B)",
+                    ) {
                         self.sidebar_open = !self.sidebar_open;
                     }
 
+                    // Minimalist brand prompt glyph `>_`
+                    ui.add_space(2.0);
                     ui.label(
-                        RichText::new("GHOSTDECK")
+                        RichText::new(">")
+                            .monospace()
                             .strong()
-                            .size(11.5)
-                            .color(theme::TEXT_MUTED),
+                            .size(13.0)
+                            .color(theme::ACCENT),
                     );
-                    ui.separator();
+                    ui.add_space(-3.0);
+                    ui.label(
+                        RichText::new("_")
+                            .monospace()
+                            .strong()
+                            .size(13.0)
+                            .color(theme::STATUS_CYAN),
+                    );
+                    ui.add_space(4.0);
 
-                    // Active session tabs
+                    // Chrome-style integrated tabs right inside the titlebar
                     let mut tab_to_select = None;
                     let mut tab_to_close = None;
+                    let tabs_max_w = (bar_rect.width() - right_reserved - 90.0).max(80.0);
 
-                    ScrollArea::horizontal()
-                        .id_salt("tabs_scroll")
-                        .max_width((ui.available_width() - 250.0).max(120.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                for tab in &self.tabs {
-                                    let is_active = self.active_tab == Some(tab.id);
-                                    let (label, dot_color) =
-                                        if let Some(s) = self.sessions.get(&tab.focused_session) {
+                    if !self.tabs.is_empty() {
+                        ScrollArea::horizontal()
+                            .id_salt("tabs_scroll")
+                            .max_width(tabs_max_w)
+                            .show(ui, |ui| {
+                                ui.horizontal_centered(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    for tab in &self.tabs {
+                                        let is_active = self.active_tab == Some(tab.id);
+                                        let (label, dot_color) = if let Some(s) =
+                                            self.sessions.get(&tab.focused_session)
+                                        {
                                             let st = s.state.lock().unwrap();
                                             let title = if !st.remote_title.is_empty() {
                                                 format!("{} - {}", s.display_name, st.remote_title)
                                             } else {
                                                 s.display_name.clone()
                                             };
-                                            let dot = status_color(&st.status);
-                                            (title, dot)
+                                            (title, status_color(&st.status))
                                         } else {
                                             ("Session".to_string(), theme::TEXT_MUTED)
                                         };
 
-                                    let fill = if is_active {
-                                        theme::BG_SELECTED
-                                    } else {
-                                        theme::BG_ELEVATED
-                                    };
-                                    let stroke = if is_active {
-                                        Stroke::new(1.0, theme::ACCENT)
-                                    } else {
-                                        Stroke::new(1.0, theme::BORDER_SUBTLE)
-                                    };
+                                        let tab_h = 30.0;
+                                        let short_label = truncate_str(&label, 24);
+                                        let tab_w = (short_label.chars().count() as f32 * 6.9 + 54.0)
+                                            .clamp(110.0, 220.0);
+                                        let (tab_rect, tab_resp) = ui.allocate_exact_size(
+                                            Vec2::new(tab_w, tab_h),
+                                            Sense::click(),
+                                        );
+                                        let tab_hovered = tab_resp.hovered();
 
-                                    egui::Frame::new()
-                                        .fill(fill)
-                                        .stroke(stroke)
-                                        .corner_radius(5)
-                                        .inner_margin(Margin::symmetric(8, 3))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(RichText::new("●").size(9.0).color(dot_color));
-                                                let lbl = ui
-                                                    .add(
-                                                        egui::Label::new(
-                                                            RichText::new(truncate_str(&label, 28))
-                                                                .size(12.0)
-                                                                .color(if is_active {
-                                                                    theme::TEXT_PRIMARY
-                                                                } else {
-                                                                    theme::TEXT_SECONDARY
-                                                                }),
-                                                        )
-                                                        .sense(Sense::click()),
-                                                    );
-                                                if lbl.clicked() {
-                                                    tab_to_select = Some(tab.id);
-                                                }
-                                                let close_btn = ui.add(
-                                                    egui::Button::new(
-                                                        RichText::new("×")
-                                                            .size(13.0)
-                                                            .color(theme::TEXT_MUTED),
-                                                    )
-                                                    .fill(Color32::TRANSPARENT)
-                                                    .stroke(Stroke::NONE)
-                                                    .min_size(Vec2::new(14.0, 14.0)),
-                                                );
-                                                if close_btn.clicked() {
-                                                    tab_to_close = Some(tab.id);
-                                                }
-                                            });
-                                        });
-                                }
+                                        let close_size = 18.0;
+                                        let close_rect = egui::Rect::from_center_size(
+                                            egui::Pos2::new(
+                                                tab_rect.right() - 14.0,
+                                                tab_rect.center().y,
+                                            ),
+                                            Vec2::splat(close_size),
+                                        );
+                                        let close_resp = ui
+                                            .interact(
+                                                close_rect,
+                                                ui.make_persistent_id(("tab_close", tab.id)),
+                                                Sense::click(),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                                        let fill = if is_active {
+                                            theme::BG_CANVAS
+                                        } else if tab_hovered || close_resp.hovered() {
+                                            theme::BG_HOVER
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        let stroke = if is_active {
+                                            Stroke::new(1.0, theme::BORDER_STRONG)
+                                        } else if tab_hovered || close_resp.hovered() {
+                                            Stroke::new(1.0, theme::BORDER_SUBTLE)
+                                        } else {
+                                            Stroke::NONE
+                                        };
+
+                                        let painter = ui.painter();
+                                        painter.rect(
+                                            tab_rect,
+                                            egui::CornerRadius::same(6),
+                                            fill,
+                                            stroke,
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        if is_active {
+                                            painter.rect_filled(
+                                                egui::Rect::from_min_size(
+                                                    egui::Pos2::new(
+                                                        tab_rect.left() + 8.0,
+                                                        tab_rect.top(),
+                                                    ),
+                                                    Vec2::new(tab_rect.width() - 16.0, 2.0),
+                                                ),
+                                                1.0,
+                                                theme::ACCENT,
+                                            );
+                                        }
+
+                                        // Status dot
+                                        painter.circle_filled(
+                                            egui::Pos2::new(
+                                                tab_rect.left() + 12.0,
+                                                tab_rect.center().y,
+                                            ),
+                                            3.5,
+                                            dot_color,
+                                        );
+
+                                        // Tab title
+                                        let title_color = if is_active || tab_hovered {
+                                            theme::TEXT_PRIMARY
+                                        } else {
+                                            theme::TEXT_SECONDARY
+                                        };
+                                        painter.text(
+                                            egui::Pos2::new(
+                                                tab_rect.left() + 22.0,
+                                                tab_rect.center().y,
+                                            ),
+                                            egui::Align2::LEFT_CENTER,
+                                            &short_label,
+                                            egui::FontId::proportional(12.0),
+                                            title_color,
+                                        );
+
+                                        // Close `×` button with subtle hover pill
+                                        if close_resp.hovered() {
+                                            painter.rect_filled(
+                                                close_rect,
+                                                4.0,
+                                                theme::BORDER_STRONG,
+                                            );
+                                        }
+                                        painter.text(
+                                            close_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "×",
+                                            egui::FontId::proportional(13.0),
+                                            if close_resp.hovered() {
+                                                theme::TEXT_PRIMARY
+                                            } else {
+                                                theme::TEXT_MUTED
+                                            },
+                                        );
+
+                                        if close_resp.clicked() {
+                                            tab_to_close = Some(tab.id);
+                                        } else if tab_resp.clicked() {
+                                            tab_to_select = Some(tab.id);
+                                        }
+                                        if tab_hovered && !close_resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                    }
+                                });
                             });
-                        });
+                    } else {
+                        ui.label(
+                            RichText::new("GhostDeck")
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
 
                     if let Some(tid) = tab_to_select {
                         self.active_tab = Some(tid);
@@ -359,25 +460,64 @@ impl GhostDeckApp {
                         self.close_tab(tid);
                     }
 
-                    // Right-side minimal utility actions
+                    // Draggable empty titlebar spacer (fills everything up to the right controls)
+                    let drag_w = (ui.available_width() - right_reserved).max(24.0);
+                    let (_drag_rect, drag_resp) = ui.allocate_exact_size(
+                        Vec2::new(drag_w, 40.0),
+                        Sense::click_and_drag(),
+                    );
+                    if drag_resp.double_clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                    } else if drag_resp.is_pointer_button_down_on() && drag_resp.dragged() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+
+                    // Right-side utility pills + native Windows min / max / close controls
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button(RichText::new("Ctrl+K").size(11.5).color(theme::TEXT_SECONDARY))
-                            .on_hover_text("Quick Connect / Command Palette")
-                            .clicked()
-                        {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+
+                        // Close button (Windows 11 crimson hover)
+                        if window_caption_button(ui, "×", 16.0, true, "Close") {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        // Maximise / Restore button
+                        if window_caption_button(
+                            ui,
+                            if is_maximized { "❐" } else { "☐" },
+                            12.0,
+                            false,
+                            if is_maximized { "Restore" } else { "Maximise" },
+                        ) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                        }
+                        // Minimise button
+                        if window_caption_button(ui, "─", 12.0, false, "Minimise") {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+
+                        ui.add_space(8.0);
+
+                        if subtle_pill_button(
+                            ui,
+                            "Ctrl+K",
+                            false,
+                            "Quick Connect / Command Palette",
+                        ) {
                             self.palette.open = true;
                             self.palette.query.clear();
                             self.palette.just_opened = true;
+                            ctx.request_repaint();
                         }
 
-                        let has_session = self.focused_session().is_some();
                         if has_session {
+                            ui.add_space(4.0);
                             let tunnels_active = self.right_drawer == RightDrawer::Tunnels;
-                            if ui
-                                .selectable_label(tunnels_active, RichText::new("Tunnels").size(11.5))
-                                .clicked()
-                            {
+                            if subtle_pill_button(
+                                ui,
+                                "Tunnels",
+                                tunnels_active,
+                                "Toggle Port Forwards Drawer",
+                            ) {
                                 self.right_drawer = if tunnels_active {
                                     RightDrawer::None
                                 } else {
@@ -385,11 +525,14 @@ impl GhostDeckApp {
                                 };
                             }
 
+                            ui.add_space(4.0);
                             let sftp_active = self.right_drawer == RightDrawer::Sftp;
-                            if ui
-                                .selectable_label(sftp_active, RichText::new("SFTP").size(11.5))
-                                .clicked()
-                            {
+                            if subtle_pill_button(
+                                ui,
+                                "SFTP",
+                                sftp_active,
+                                "Toggle SFTP File Browser",
+                            ) {
                                 if sftp_active {
                                     self.right_drawer = RightDrawer::None;
                                 } else {
@@ -689,6 +832,9 @@ impl eframe::App for GhostDeckApp {
         self.render_sidebar(ui);
         self.render_right_drawer(ui);
         self.render_center(ui, modal_open);
+
+        // Frameless 8-way window edge resize handles + subtle 1px border when not maximised
+        handle_window_resize_edges(&ctx);
 
         // Render active modals in Foreground order above all panels
         let _prompt_open = show_session_prompts(&ctx, &all_sessions, &mut self.auth_ui);
@@ -1042,39 +1188,60 @@ fn render_group_row(
         .and_then(theme::parse_hex_color)
         .unwrap_or(theme::TEXT_MUTED);
 
-    let row = ui.horizontal(|ui| {
-        ui.add_space(indent);
-        let arrow = if group.expanded || !filter.is_empty() {
-            "▾"
-        } else {
-            "▸"
-        };
-        let resp = ui.add(
-            egui::Button::new(
-                RichText::new(format!("{arrow}  {}", group.name))
-                    .size(12.5)
-                    .strong()
-                    .color(theme::TEXT_PRIMARY),
-            )
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::NONE),
-        );
-        if resp.clicked() {
-            group.expanded = !group.expanded;
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(format!("{count}"))
-                    .monospace()
-                    .size(10.5)
-                    .color(theme::TEXT_MUTED),
-            );
-            ui.label(RichText::new("●").size(8.0).color(tag_color));
-        });
-        resp
-    });
+    let row_h = 26.0;
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), row_h),
+        Sense::click(),
+    );
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = resp.hovered();
 
-    row.inner.context_menu(|ui| {
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(5), theme::BG_HOVER);
+    }
+
+    let arrow = if group.expanded || !filter.is_empty() {
+        "▾"
+    } else {
+        "▸"
+    };
+    let painter = ui.painter();
+    painter.text(
+        egui::Pos2::new(rect.left() + 6.0 + indent, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        format!("{arrow}  {}", group.name),
+        egui::FontId::proportional(12.5),
+        if hovered {
+            Color32::WHITE
+        } else {
+            theme::TEXT_PRIMARY
+        },
+    );
+
+    // Right-aligned tag dot + host count
+    painter.text(
+        egui::Pos2::new(rect.right() - 8.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        format!("{count}"),
+        egui::FontId::monospace(10.5),
+        if hovered {
+            theme::TEXT_SECONDARY
+        } else {
+            theme::TEXT_MUTED
+        },
+    );
+    painter.circle_filled(
+        egui::Pos2::new(rect.right() - 26.0, rect.center().y),
+        3.2,
+        tag_color,
+    );
+
+    if resp.clicked() {
+        group.expanded = !group.expanded;
+    }
+
+    resp.context_menu(|ui| {
         if ui.button("Connect All in Group").clicked() {
             *action = Some(SidebarAction::ConnectGroup(group.id));
             ui.close();
@@ -1124,62 +1291,235 @@ fn render_host_row(
             .color_tag
             .as_deref()
             .and_then(theme::parse_hex_color)
-            .unwrap_or(Color32::from_rgb(0x3B, 0x42, 0x56))
+            .unwrap_or(Color32::from_rgb(0x47, 0x51, 0x69))
     };
 
-    let row = ui.horizontal(|ui| {
-        ui.add_space(indent + 10.0);
-        ui.label(RichText::new("●").size(8.5).color(dot_col));
-        let resp = ui.add(
-            egui::Button::new(
-                RichText::new(&host.name)
-                    .size(12.5)
-                    .color(if is_live {
-                        theme::TEXT_PRIMARY
-                    } else {
-                        theme::TEXT_SECONDARY
-                    }),
-            )
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::NONE),
-        );
-        if resp.double_clicked() || resp.clicked() {
-            // Single click selects / double click connects; keep single-click snappy via right-click or double-click
-            if resp.double_clicked() {
-                *action = Some(SidebarAction::ConnectHost(host.id));
-            }
-        }
-        resp
-    });
+    let row_h = 25.0;
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), row_h),
+        Sense::click(),
+    );
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("{} (double-click to connect)", host.hostname));
+    let hovered = resp.hovered();
 
-    row.inner
-        .on_hover_text(format!("{} (double-click to connect)", host.hostname))
-        .context_menu(|ui| {
-            if ui.button("Connect").clicked() {
-                *action = Some(SidebarAction::ConnectHost(host.id));
-                ui.close();
-            }
-            if ui.button("Open in Split Right").clicked() {
-                *action = Some(SidebarAction::SplitConnectHost(host.id, SplitAxis::Horizontal));
-                ui.close();
-            }
-            if ui.button("Open in Split Down").clicked() {
-                *action = Some(SidebarAction::SplitConnectHost(host.id, SplitAxis::Vertical));
-                ui.close();
-            }
-            ui.separator();
-            if ui.button("Properties").clicked() {
-                *action = Some(SidebarAction::EditHost(host.id));
-                ui.close();
-            }
-            if ui
-                .button(RichText::new("Delete Host").color(theme::STATUS_RED))
-                .clicked()
-            {
-                *action = Some(SidebarAction::DeleteNode(host.id));
-                ui.close();
-            }
-        });
+    if hovered {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(5), theme::BG_HOVER);
+    }
+
+    let painter = ui.painter();
+    painter.circle_filled(
+        egui::Pos2::new(rect.left() + 14.0 + indent, rect.center().y),
+        3.3,
+        dot_col,
+    );
+    painter.text(
+        egui::Pos2::new(rect.left() + 24.0 + indent, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        &host.name,
+        egui::FontId::proportional(12.5),
+        if is_live || hovered {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SECONDARY
+        },
+    );
+
+    if resp.double_clicked() {
+        *action = Some(SidebarAction::ConnectHost(host.id));
+    }
+
+    resp.context_menu(|ui| {
+        if ui.button("Connect").clicked() {
+            *action = Some(SidebarAction::ConnectHost(host.id));
+            ui.close();
+        }
+        if ui.button("Open in Split Right").clicked() {
+            *action = Some(SidebarAction::SplitConnectHost(host.id, SplitAxis::Horizontal));
+            ui.close();
+        }
+        if ui.button("Open in Split Down").clicked() {
+            *action = Some(SidebarAction::SplitConnectHost(host.id, SplitAxis::Vertical));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Properties").clicked() {
+            *action = Some(SidebarAction::EditHost(host.id));
+            ui.close();
+        }
+        if ui
+            .button(RichText::new("Delete Host").color(theme::STATUS_RED))
+            .clicked()
+        {
+            *action = Some(SidebarAction::DeleteNode(host.id));
+            ui.close();
+        }
+    });
+}
+
+fn icon_pill_button(ui: &mut egui::Ui, glyph: &str, size: f32, tooltip: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 26.0), Sense::click());
+    let resp = resp
+        .on_hover_text(tooltip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(5), theme::BG_HOVER);
+    }
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        egui::FontId::proportional(size),
+        if resp.hovered() {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SECONDARY
+        },
+    );
+    resp.clicked()
+}
+
+fn subtle_pill_button(ui: &mut egui::Ui, label: &str, active: bool, tooltip: &str) -> bool {
+    let w = (label.len() as f32 * 7.0 + 18.0).max(46.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
+    let resp = resp
+        .on_hover_text(tooltip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fill = if active {
+        theme::ACCENT_SOFT
+    } else if resp.hovered() {
+        theme::BG_HOVER
+    } else {
+        theme::BG_ELEVATED
+    };
+    let stroke = if active {
+        Stroke::new(1.0, theme::ACCENT)
+    } else if resp.hovered() {
+        Stroke::new(1.0, theme::BORDER_STRONG)
+    } else {
+        Stroke::new(1.0, theme::BORDER_SUBTLE)
+    };
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(5),
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(11.5),
+        if active || resp.hovered() {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SECONDARY
+        },
+    );
+    resp.clicked()
+}
+
+fn window_caption_button(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    size: f32,
+    is_close: bool,
+    tooltip: &str,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(46.0, 40.0), Sense::click());
+    let resp = resp
+        .on_hover_text(tooltip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        let bg = if is_close {
+            theme::CLOSE_HOVER_BG
+        } else {
+            theme::BG_HOVER
+        };
+        ui.painter().rect_filled(rect, 0.0, bg);
+    }
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        egui::FontId::proportional(size),
+        if resp.hovered() {
+            Color32::WHITE
+        } else {
+            theme::TEXT_SECONDARY
+        },
+    );
+    resp.clicked()
+}
+
+fn handle_window_resize_edges(ctx: &egui::Context) {
+    let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    if is_maximized {
+        return;
+    }
+
+    let rect = ctx.viewport_rect();
+    // Draw a subtle 1px border around the frameless window so it separates cleanly from dark wallpapers
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("frameless_window_border"),
+    ))
+    .rect_stroke(
+        rect,
+        0.0,
+        Stroke::new(1.0, theme::BORDER_STRONG),
+        egui::StrokeKind::Inside,
+    );
+
+    let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+    let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
+    let Some(pos) = pointer_pos else {
+        return;
+    };
+
+    let edge = 5.0;
+    let corner = 12.0;
+    let left = pos.x <= rect.left() + edge;
+    let right = pos.x >= rect.right() - edge;
+    let top = pos.y <= rect.top() + edge;
+    let bottom = pos.y >= rect.bottom() - edge;
+
+    let left_c = pos.x <= rect.left() + corner;
+    let right_c = pos.x >= rect.right() - corner;
+    let top_c = pos.y <= rect.top() + corner;
+    let bottom_c = pos.y >= rect.bottom() - corner;
+
+    use egui::{CursorIcon, ResizeDirection, ViewportCommand};
+    let hit = if (top_c && left_c) && (top || left) {
+        Some((ResizeDirection::NorthWest, CursorIcon::ResizeNwSe))
+    } else if (top_c && right_c) && (top || right) {
+        Some((ResizeDirection::NorthEast, CursorIcon::ResizeNeSw))
+    } else if (bottom_c && left_c) && (bottom || left) {
+        Some((ResizeDirection::SouthWest, CursorIcon::ResizeNeSw))
+    } else if (bottom_c && right_c) && (bottom || right) {
+        Some((ResizeDirection::SouthEast, CursorIcon::ResizeNwSe))
+    } else if top {
+        Some((ResizeDirection::North, CursorIcon::ResizeVertical))
+    } else if bottom {
+        Some((ResizeDirection::South, CursorIcon::ResizeVertical))
+    } else if left {
+        Some((ResizeDirection::West, CursorIcon::ResizeHorizontal))
+    } else if right {
+        Some((ResizeDirection::East, CursorIcon::ResizeHorizontal))
+    } else {
+        None
+    };
+
+    if let Some((dir, cursor)) = hit {
+        ctx.set_cursor_icon(cursor);
+        if primary_pressed {
+            ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
+        }
+    }
 }
 
 fn status_color(status: &SessionStatus) -> Color32 {
