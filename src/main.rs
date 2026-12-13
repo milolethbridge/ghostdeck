@@ -33,6 +33,12 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport,
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            // Avoid blocking Windows WM_SIZING resize loops on WGL vblank;
+            // DWM composites tear-free and eframe stays reactive (0% idle CPU).
+            vsync: false,
+            ..Default::default()
+        },
         ..Default::default()
     };
 

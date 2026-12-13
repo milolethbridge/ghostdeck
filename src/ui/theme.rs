@@ -13,9 +13,9 @@ pub const CLOSE_HOVER_BG: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
 pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x21, 0x26, 0x34);
 pub const BORDER_STRONG: Color32 = Color32::from_rgb(0x31, 0x38, 0x4C);
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xE6, 0xE9, 0xF2);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0x9A, 0xA4, 0xB8);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x66, 0x70, 0x85);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xEC, 0xEF, 0xF6);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xB4, 0xBD, 0xD0);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x8A, 0x94, 0xAA);
 
 pub const ACCENT: Color32 = Color32::from_rgb(0x6E, 0x8B, 0xFF);
 pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0x23, 0x2D, 0x4B);
@@ -53,9 +53,11 @@ pub fn apply_theme(ctx: &egui::Context) {
     let mut visuals = Visuals::dark();
 
     visuals.dark_mode = true;
-    // Crisp, pixel-aligned Windows typography: keep hinting on and disable blurry subpixel binning
+    // Crisp, pixel-aligned dark-mode Windows typography
     visuals.text_options.font_hinting = true;
     visuals.text_options.subpixel_binning = false;
+    visuals.text_options.color_transfer_function =
+        egui::epaint::FontColorTransferFunction::DARK_MODE_DEFAULT;
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.panel_fill = BG_CANVAS;
     visuals.window_fill = BG_ELEVATED;
@@ -93,6 +95,26 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.active.corner_radius = CornerRadius::same(5);
 
     style.visuals = visuals;
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::new(14.0, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::new(13.5, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::new(12.5, FontFamily::Proportional),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Monospace,
+        egui::FontId::new(14.0, FontFamily::Monospace),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::new(19.0, FontFamily::Proportional),
+    );
     style.spacing.item_spacing = egui::vec2(6.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.indent = 14.0;

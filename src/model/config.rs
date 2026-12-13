@@ -274,7 +274,7 @@ fn default_version() -> u32 {
 }
 
 fn default_font_size() -> f32 {
-    14.0
+    15.0
 }
 
 impl Default for Workspace {
@@ -287,7 +287,7 @@ impl Default for Workspace {
 
         Self {
             version: 1,
-            terminal_font_size: 14.0,
+            terminal_font_size: 15.0,
             window: WindowState::default(),
             defaults,
             nodes: Vec::new(),
