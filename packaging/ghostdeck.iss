@@ -37,6 +37,7 @@ PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=dialog commandline
 CloseApplications=yes
 RestartApplications=no
+ChangesEnvironment=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -56,8 +57,9 @@ Name: "{autoprograms}\GhostDeck"; Filename: "{app}\ghostdeck.exe"; IconFilename:
 Name: "{autodesktop}\GhostDeck"; Filename: "{app}\ghostdeck.exe"; IconFilename: "{app}\ghostdeck.ico"; Tasks: desktopicon
 
 [Registry]
-; Optional PATH registration (HKLM in admin mode, HKCU in user mode)
-Root: HKA; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath(ExpandConstant('{app}'))
+; Optional PATH registration: HKLM\SYSTEM\...\Environment in admin mode, HKCU\Environment in per-user mode
+Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: IsAdminInstallMode and NeedsAddPath(ExpandConstant('{app}'))
+Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: (not IsAdminInstallMode) and NeedsAddPath(ExpandConstant('{app}'))
 
 [Run]
 Filename: "{app}\ghostdeck.exe"; Description: "{cm:LaunchProgram,GhostDeck}"; Flags: nowait postinstall skipifsilent
@@ -67,13 +69,20 @@ function NeedsAddPath(Param: string): boolean;
 var
   OrigPath: string;
   RootKey: Integer;
+  SubKey: string;
 begin
   if IsAdminInstallMode then
-    RootKey := HKEY_LOCAL_MACHINE
+  begin
+    RootKey := HKEY_LOCAL_MACHINE;
+    SubKey := 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
+  end
   else
+  begin
     RootKey := HKEY_CURRENT_USER;
+    SubKey := 'Environment';
+  end;
 
-  if not RegQueryStringValue(RootKey, 'Environment', 'Path', OrigPath) then
+  if not RegQueryStringValue(RootKey, SubKey, 'Path', OrigPath) then
   begin
     Result := True;
     exit;
