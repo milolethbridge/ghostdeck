@@ -2,7 +2,7 @@
 //! recursive split panes, GPU `libghostty-vt` terminal views, SFTP & tunnels drawers, and Ctrl+K palette.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use egui::{Color32, Key, Margin, RichText, ScrollArea, Sense, Stroke, Vec2};
 use uuid::Uuid;
@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::model::ssh_config::{import_into_workspace, read_default_ssh_config};
 use crate::model::{EffectiveHostSettings, GroupNode, HostNode, TreeNode, Workspace};
 use crate::ssh::{SessionHandle, SessionStatus, SshManager};
+use crate::ui::cleartype_gl::ClearTypeTerminalRenderer;
 use crate::ui::drawers::{DrawerUiState, show_sftp_drawer, show_tunnels_drawer};
 use crate::ui::modals::{
     AuthPromptUiState, CommandPaletteState, NodeEditorState, PaletteAction, show_command_palette,
@@ -54,12 +55,18 @@ pub struct GhostDeckApp {
     confirm_exit_open: bool,
     confirmed_exit: bool,
     toast: Option<(String, f64)>,
+    cleartype_gl: Option<Arc<Mutex<ClearTypeTerminalRenderer>>>,
 }
 
 impl GhostDeckApp {
     pub fn new(cc: &eframe::CreationContext<'_>, workspace: Workspace) -> Self {
         theme::apply_theme(&cc.egui_ctx);
         let ssh = SshManager::new().expect("failed to initialize Tokio SSH runtime");
+        let cleartype_gl = cc
+            .gl
+            .as_ref()
+            .and_then(ClearTypeTerminalRenderer::new)
+            .map(|r| Arc::new(Mutex::new(r)));
 
         Self {
             workspace,
@@ -78,6 +85,7 @@ impl GhostDeckApp {
             confirm_exit_open: false,
             confirmed_exit: false,
             toast: None,
+            cleartype_gl,
         }
     }
 
@@ -374,9 +382,9 @@ impl GhostDeckApp {
                                         };
 
                                         let tab_h = 30.0;
-                                        let short_label = truncate_str(&label, 24);
+                                        let short_label = truncate_str(&label, 28);
                                         let tab_w = (short_label.chars().count() as f32 * 7.5 + 56.0)
-                                            .clamp(118.0, 232.0);
+                                            .clamp(124.0, 260.0);
                                         let (tab_rect, tab_resp) = ui.allocate_exact_size(
                                             Vec2::new(tab_w, tab_h),
                                             Sense::click(),
@@ -777,6 +785,7 @@ impl GhostDeckApp {
                             &mut self.term_views,
                             font_size,
                             modal_open,
+                            self.cleartype_gl.as_ref(),
                             &mut pending_close,
                             &mut pending_split,
                             &mut pending_reconnect,
@@ -1009,7 +1018,12 @@ impl eframe::App for GhostDeckApp {
         }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let (Some(gl), Some(ct)) = (gl, &self.cleartype_gl) {
+            if let Ok(mut renderer) = ct.lock() {
+                renderer.destroy(gl);
+            }
+        }
         let _ = self.workspace.save();
     }
 }
@@ -1023,6 +1037,7 @@ fn render_pane_node(
     term_views: &mut HashMap<Uuid, TerminalViewState>,
     font_size: f32,
     modal_open: bool,
+    cleartype: Option<&Arc<Mutex<ClearTypeTerminalRenderer>>>,
     pending_close: &mut Option<Uuid>,
     pending_split: &mut Option<(Uuid, SplitAxis)>,
     pending_reconnect: &mut Option<Uuid>,
@@ -1091,32 +1106,34 @@ fn render_pane_node(
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if ui
-                                                .small_button("×")
-                                                .on_hover_text("Close pane")
-                                                .clicked()
-                                            {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            if icon_pill_button(ui, "×", 14.0, "Close pane") {
                                                 *pending_close = Some(sid);
                                             }
                                             if !status.is_connected()
-                                                && ui
-                                                    .small_button("Reconnect")
-                                                    .clicked()
+                                                && subtle_pill_button(
+                                                    ui,
+                                                    "Reconnect",
+                                                    false,
+                                                    "Reconnect SSH session",
+                                                )
                                             {
                                                 *pending_reconnect = Some(sid);
                                             }
-                                            if ui
-                                                .small_button("⬓")
-                                                .on_hover_text("Split Down (Ctrl+Shift+E)")
-                                                .clicked()
-                                            {
+                                            if icon_pill_button(
+                                                ui,
+                                                "⬓",
+                                                13.0,
+                                                "Split Down (Ctrl+Shift+E)",
+                                            ) {
                                                 *pending_split = Some((sid, SplitAxis::Vertical));
                                             }
-                                            if ui
-                                                .small_button("◫")
-                                                .on_hover_text("Split Right (Ctrl+Shift+D)")
-                                                .clicked()
-                                            {
+                                            if icon_pill_button(
+                                                ui,
+                                                "◫",
+                                                13.0,
+                                                "Split Right (Ctrl+Shift+D)",
+                                            ) {
                                                 *pending_split = Some((sid, SplitAxis::Horizontal));
                                             }
                                         },
@@ -1131,6 +1148,7 @@ fn render_pane_node(
                             font_size,
                             is_focused,
                             modal_open,
+                            cleartype,
                         );
                         if clicked {
                             *focused = sid;
@@ -1173,6 +1191,7 @@ fn render_pane_node(
                         term_views,
                         font_size,
                         modal_open,
+                        cleartype,
                         pending_close,
                         pending_split,
                         pending_reconnect,
@@ -1202,6 +1221,7 @@ fn render_pane_node(
                         term_views,
                         font_size,
                         modal_open,
+                        cleartype,
                         pending_close,
                         pending_split,
                         pending_reconnect,
@@ -1231,6 +1251,7 @@ fn render_pane_node(
                         term_views,
                         font_size,
                         modal_open,
+                        cleartype,
                         pending_close,
                         pending_split,
                         pending_reconnect,
@@ -1260,6 +1281,7 @@ fn render_pane_node(
                         term_views,
                         font_size,
                         modal_open,
+                        cleartype,
                         pending_close,
                         pending_split,
                         pending_reconnect,
