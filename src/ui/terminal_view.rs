@@ -85,6 +85,7 @@ pub fn show_terminal_pane(
     let (rect, response) = ui.allocate_exact_size(available, Sense::click_and_drag());
 
     let clicked = response.clicked() || response.drag_started();
+    let font_size = font_size.round().max(11.0);
     let font_id = FontId::monospace(font_size);
     let bold_font_id = FontId::new(font_size, egui::FontFamily::Name("mono_bold".into()));
     let ppp = ui.ctx().pixels_per_point().max(1.0);

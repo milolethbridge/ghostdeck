@@ -53,11 +53,11 @@ pub fn apply_theme(ctx: &egui::Context) {
     let mut visuals = Visuals::dark();
 
     visuals.dark_mode = true;
-    // Crisp, pixel-aligned dark-mode Windows typography
+    // Crisp, pixel-aligned dark-mode Windows typography (avoid halo bloat on 96 DPI)
     visuals.text_options.font_hinting = true;
     visuals.text_options.subpixel_binning = false;
     visuals.text_options.color_transfer_function =
-        egui::epaint::FontColorTransferFunction::DARK_MODE_DEFAULT;
+        egui::epaint::FontColorTransferFunction::Gamma(0.76);
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.panel_fill = BG_CANVAS;
     visuals.window_fill = BG_ELEVATED;
@@ -101,11 +101,11 @@ pub fn apply_theme(ctx: &egui::Context) {
     );
     style.text_styles.insert(
         egui::TextStyle::Button,
-        egui::FontId::new(13.5, FontFamily::Proportional),
+        egui::FontId::new(14.0, FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Small,
-        egui::FontId::new(12.5, FontFamily::Proportional),
+        egui::FontId::new(12.0, FontFamily::Proportional),
     );
     style.text_styles.insert(
         egui::TextStyle::Monospace,
@@ -113,7 +113,7 @@ pub fn apply_theme(ctx: &egui::Context) {
     );
     style.text_styles.insert(
         egui::TextStyle::Heading,
-        egui::FontId::new(19.0, FontFamily::Proportional),
+        egui::FontId::new(20.0, FontFamily::Proportional),
     );
     style.spacing.item_spacing = egui::vec2(6.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
@@ -131,6 +131,21 @@ pub fn apply_theme(ctx: &egui::Context) {
 fn load_windows_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
+    // Disable symmetric_rendering + preserve_linear_metrics so Windows TrueType bytecode
+    // in segoeui.ttf and consola.ttf actually snaps vertical & horizontal stems to whole pixels!
+    let crisp_tweak = egui::FontTweak {
+        hinting: Some(true),
+        hinting_target: egui::epaint::text::HintingTarget::Smooth(
+            egui::epaint::text::SmoothHinting {
+                light: false,
+                symmetric_rendering: false,
+                preserve_linear_metrics: false,
+            },
+        ),
+        subpixel_binning: Some(false),
+        ..Default::default()
+    };
+
     // Monospace regular (prefer Cascadia Mono -> Consolas)
     let mono_candidates = [
         r"C:\Windows\Fonts\CascadiaMono.ttf",
@@ -138,9 +153,11 @@ fn load_windows_fonts(ctx: &egui::Context) {
     ];
     for path in mono_candidates {
         if let Ok(bytes) = std::fs::read(path) {
+            let mut data = FontData::from_owned(bytes);
+            data.tweak = crisp_tweak.clone();
             fonts
                 .font_data
-                .insert("ghostdeck_mono".to_owned(), FontData::from_owned(bytes).into());
+                .insert("ghostdeck_mono".to_owned(), data.into());
             fonts
                 .families
                 .entry(FontFamily::Monospace)
@@ -158,10 +175,11 @@ fn load_windows_fonts(ctx: &egui::Context) {
     ];
     for path in mono_bold_candidates {
         if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert(
-                "ghostdeck_mono_bold".to_owned(),
-                FontData::from_owned(bytes).into(),
-            );
+            let mut data = FontData::from_owned(bytes);
+            data.tweak = crisp_tweak.clone();
+            fonts
+                .font_data
+                .insert("ghostdeck_mono_bold".to_owned(), data.into());
             fonts.families.insert(
                 FontFamily::Name("mono_bold".into()),
                 vec!["ghostdeck_mono_bold".to_owned()],
@@ -177,9 +195,11 @@ fn load_windows_fonts(ctx: &egui::Context) {
     ];
     for path in ui_candidates {
         if let Ok(bytes) = std::fs::read(path) {
+            let mut data = FontData::from_owned(bytes);
+            data.tweak = crisp_tweak.clone();
             fonts
                 .font_data
-                .insert("ghostdeck_ui".to_owned(), FontData::from_owned(bytes).into());
+                .insert("ghostdeck_ui".to_owned(), data.into());
             fonts
                 .families
                 .entry(FontFamily::Proportional)

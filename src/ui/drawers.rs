@@ -170,7 +170,7 @@ pub fn show_sftp_drawer(ui: &mut Ui, session: &Arc<SessionHandle>, state: &mut D
                             theme::TEXT_SECONDARY
                         };
                         let clicked = ui
-                            .selectable_label(false, RichText::new(&entry.name).color(name_color).size(12.5))
+                            .selectable_label(false, RichText::new(&entry.name).color(name_color).size(13.0))
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(format!("{}  {}", entry.permissions, entry.path))
                             .clicked();
@@ -340,7 +340,7 @@ pub fn show_tunnels_drawer(ui: &mut Ui, session: &Arc<SessionHandle>, state: &mu
                         ui.label(
                             RichText::new(fwd.rule.summary())
                                 .monospace()
-                                .size(11.5)
+                                .size(12.0)
                                 .color(theme::TEXT_PRIMARY),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -501,7 +501,7 @@ impl GhostDeckApp {
                     } else {
                         ui.label(
                             RichText::new("GhostDeck")
-                                .size(13.5)
+                                .size(14.0)
                                 .color(theme::TEXT_SECONDARY),
                         );
                     }
@@ -684,7 +684,7 @@ impl GhostDeckApp {
                         );
                         ui.label(
                             RichText::new("Add a host, create a group with shared creds, or import ~/.ssh/config.")
-                                .size(11.5)
+                                .size(12.0)
                                 .color(theme::TEXT_MUTED),
                         );
                     } else {
@@ -804,13 +804,13 @@ impl GhostDeckApp {
 
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let total_btn_w = 172.0 + 114.0 + 162.0 + 16.0;
-                        let pad = ((ui.available_width() - total_btn_w) * 0.5).max(0.0);
+                        let total_btn_w = 178.0 + 118.0 + 168.0 + 16.0;
+                        let pad = ((ui.available_width() - total_btn_w) * 0.5).floor().max(0.0);
                         ui.add_space(pad);
                         if ui
                             .add_sized(
-                                [172.0, 32.0],
-                                egui::Button::new(RichText::new("Quick Connect (Ctrl+K)").size(13.5)),
+                                [178.0, 32.0],
+                                egui::Button::new(RichText::new("Quick Connect (Ctrl+K)").size(14.0)),
                             )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
@@ -822,8 +822,8 @@ impl GhostDeckApp {
                         }
                         if ui
                             .add_sized(
-                                [114.0, 32.0],
-                                egui::Button::new(RichText::new("+ New Host").size(13.5)),
+                                [118.0, 32.0],
+                                egui::Button::new(RichText::new("+ New Host").size(14.0)),
                             )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
@@ -833,8 +833,8 @@ impl GhostDeckApp {
                         }
                         if ui
                             .add_sized(
-                                [162.0, 32.0],
-                                egui::Button::new(RichText::new("Import ~/.ssh/config").size(13.5)),
+                                [168.0, 32.0],
+                                egui::Button::new(RichText::new("Import ~/.ssh/config").size(14.0)),
                             )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
@@ -846,7 +846,7 @@ impl GhostDeckApp {
                     ui.add_space(24.0);
                     ui.horizontal(|ui| {
                         let card_w = 464.0;
-                        let pad = ((ui.available_width() - card_w) * 0.5).max(0.0);
+                        let pad = ((ui.available_width() - card_w) * 0.5).floor().max(0.0);
                         ui.add_space(pad);
                         egui::Frame::new()
                             .fill(theme::BG_SIDEBAR)
@@ -876,13 +876,13 @@ impl GhostDeckApp {
                                                     ui.label(
                                                         RichText::new(k)
                                                             .monospace()
-                                                            .size(12.5)
+                                                            .size(13.0)
                                                             .color(theme::STATUS_CYAN),
                                                     );
                                                 });
                                             ui.label(
                                                 RichText::new(v)
-                                                    .size(13.5)
+                                                    .size(14.0)
                                                     .color(theme::TEXT_SECONDARY),
                                             );
                                             ui.end_row();
@@ -1060,13 +1060,13 @@ fn render_pane_node(
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new("●")
-                                            .size(9.5)
+                                            .size(10.0)
                                             .color(status_color(&status)),
                                     );
                                     ui.label(
                                         RichText::new(&session.display_name)
                                             .strong()
-                                            .size(12.5)
+                                            .size(13.0)
                                             .color(if is_focused {
                                                 theme::TEXT_PRIMARY
                                             } else {
@@ -1083,7 +1083,7 @@ fn render_pane_node(
                                         ui.label(
                                             RichText::new(format!("[{fwd_count} fwd]"))
                                                 .monospace()
-                                                .size(11.5)
+                                                .size(12.0)
                                                 .color(theme::STATUS_CYAN),
                                         );
                                     }
@@ -1341,10 +1341,10 @@ fn render_group_row(
     };
     let painter = ui.painter();
     painter.text(
-        egui::Pos2::new(rect.left() + 6.0 + indent, rect.center().y),
+        egui::Pos2::new(rect.left() + 6.0 + indent, rect.center().y.round()),
         egui::Align2::LEFT_CENTER,
         format!("{arrow}  {}", group.name),
-        egui::FontId::proportional(13.5),
+        egui::FontId::proportional(14.0),
         if hovered {
             Color32::WHITE
         } else {
@@ -1354,10 +1354,10 @@ fn render_group_row(
 
     // Right-aligned tag dot + host count
     painter.text(
-        egui::Pos2::new(rect.right() - 8.0, rect.center().y),
+        egui::Pos2::new(rect.right() - 8.0, rect.center().y.round()),
         egui::Align2::RIGHT_CENTER,
         format!("{count}"),
-        egui::FontId::monospace(11.5),
+        egui::FontId::monospace(12.0),
         if hovered {
             theme::TEXT_SECONDARY
         } else {
@@ -1449,10 +1449,10 @@ fn render_host_row(
         dot_col,
     );
     painter.text(
-        egui::Pos2::new(rect.left() + 25.0 + indent, rect.center().y),
+        egui::Pos2::new(rect.left() + 25.0 + indent, rect.center().y.round()),
         egui::Align2::LEFT_CENTER,
         &host.name,
-        egui::FontId::proportional(13.5),
+        egui::FontId::proportional(14.0),
         if is_live || hovered {
             theme::TEXT_PRIMARY
         } else {
@@ -1543,10 +1543,10 @@ fn subtle_pill_button(ui: &mut egui::Ui, label: &str, active: bool, tooltip: &st
         egui::StrokeKind::Inside,
     );
     ui.painter().text(
-        rect.center(),
+        egui::Pos2::new(rect.center().x.round(), rect.center().y.round()),
         egui::Align2::CENTER_CENTER,
         label,
-        egui::FontId::proportional(12.5),
+        egui::FontId::proportional(13.0),
         if active || resp.hovered() {
             theme::TEXT_PRIMARY
         } else {

@@ -627,7 +627,7 @@ pub fn show_node_editor(
                         ui.add(
                             egui::TextEdit::singleline(&mut editor.startup_command)
                                 .desired_width(FIELD_W)
-                                .font(egui::FontId::monospace(12.5))
+                                .font(egui::FontId::monospace(13.0))
                                 .hint_text("Optional command run on connect (e.g. tmux attach)"),
                         );
                         ui.end_row();
@@ -663,7 +663,7 @@ pub fn show_node_editor(
                 ui.label(
                     RichText::new("Port Forwards (auto-started on connect)")
                         .strong()
-                        .size(12.5)
+                        .size(13.0)
                         .color(theme::TEXT_PRIMARY),
                 );
                 ui.add_space(4.0);
@@ -722,7 +722,7 @@ pub fn show_node_editor(
                         ui.label(
                             RichText::new(rule.summary())
                                 .monospace()
-                                .size(11.5)
+                                .size(12.0)
                                 .color(theme::TEXT_SECONDARY),
                         );
                         if ui.small_button("Remove").clicked() {
@@ -907,7 +907,7 @@ pub fn show_session_prompts(
                             ui.label(
                                 RichText::new(format!("{}  {}", prompt.algorithm, prompt.fingerprint))
                                     .monospace()
-                                    .size(11.5)
+                                    .size(12.0)
                                     .color(theme::STATUS_CYAN),
                             );
                         });
@@ -1061,7 +1061,7 @@ pub fn show_exit_confirm_modal(
                     ui.label(
                         RichText::new(format!("{}{suffix}", preview.join(", ")))
                             .monospace()
-                            .size(11.5)
+                            .size(12.0)
                             .color(theme::TEXT_SECONDARY),
                     );
                 });
