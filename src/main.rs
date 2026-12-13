@@ -31,14 +31,47 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+    wgpu_options.surface = eframe::egui_wgpu::SurfaceConfig {
+        // Fifo pacing with 1-frame latency keeps swapchain buffers minimal (2) and avoids uncapped spin.
+        present_mode: eframe::wgpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: Some(1),
+    };
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_options.wgpu_setup {
+        // Use DX12 DirectComposition (DxgiFromVisual) so DWM composites the swapchain visual
+        // 1:1 top-left without DXGI_SCALING_STRETCH jittering static titlebar/sidebar panels.
+        #[cfg(windows)]
+        {
+            setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+            setup.instance_descriptor.flags = eframe::wgpu::InstanceFlags::empty();
+            setup
+                .instance_descriptor
+                .backend_options
+                .dx12
+                .presentation_system = eframe::wgpu::Dx12SwapchainKind::DxgiFromVisual;
+            setup
+                .instance_descriptor
+                .backend_options
+                .dx12
+                .shader_compiler = eframe::wgpu::Dx12Compiler::Fxc;
+        }
+        setup.power_preference = eframe::wgpu::PowerPreference::HighPerformance;
+        // Favor minimal RAM/VRAM allocation slabs instead of game-sized pools.
+        setup.device_descriptor = std::sync::Arc::new(|_adapter| eframe::wgpu::DeviceDescriptor {
+            label: Some("ghostdeck_dx12"),
+            required_limits: eframe::wgpu::Limits {
+                max_texture_dimension_2d: 8192,
+                ..eframe::wgpu::Limits::downlevel_defaults()
+            },
+            memory_hints: eframe::wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        });
+    }
+
     let native_options = eframe::NativeOptions {
         viewport,
-        glow_options: eframe::egui_glow::GlowConfiguration {
-            // Avoid blocking Windows WM_SIZING resize loops on WGL vblank;
-            // DWM composites tear-free and eframe stays reactive (0% idle CPU).
-            vsync: false,
-            ..Default::default()
-        },
+        wgpu_options,
+        dithering: false,
         ..Default::default()
     };
 

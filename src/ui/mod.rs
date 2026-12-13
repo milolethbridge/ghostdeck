@@ -1,5 +1,4 @@
 pub mod app;
-pub mod cleartype_gl;
 pub mod drawers;
 pub mod modals;
 pub mod panes;

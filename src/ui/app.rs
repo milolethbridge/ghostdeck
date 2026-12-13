@@ -2,7 +2,7 @@
 //! recursive split panes, GPU `libghostty-vt` terminal views, SFTP & tunnels drawers, and Ctrl+K palette.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use egui::{Color32, Key, Margin, RichText, ScrollArea, Sense, Stroke, Vec2};
 use uuid::Uuid;
@@ -10,7 +10,6 @@ use uuid::Uuid;
 use crate::model::ssh_config::{import_into_workspace, read_default_ssh_config};
 use crate::model::{EffectiveHostSettings, GroupNode, HostNode, TreeNode, Workspace};
 use crate::ssh::{SessionHandle, SessionStatus, SshManager};
-use crate::ui::cleartype_gl::ClearTypeTerminalRenderer;
 use crate::ui::drawers::{DrawerUiState, show_sftp_drawer, show_tunnels_drawer};
 use crate::ui::modals::{
     AuthPromptUiState, CommandPaletteState, NodeEditorState, PaletteAction, show_command_palette,
@@ -55,18 +54,13 @@ pub struct GhostDeckApp {
     confirm_exit_open: bool,
     confirmed_exit: bool,
     toast: Option<(String, f64)>,
-    cleartype_gl: Option<Arc<Mutex<ClearTypeTerminalRenderer>>>,
 }
 
 impl GhostDeckApp {
     pub fn new(cc: &eframe::CreationContext<'_>, workspace: Workspace) -> Self {
+        configure_win32_window(cc);
         theme::apply_theme(&cc.egui_ctx);
         let ssh = SshManager::new().expect("failed to initialize Tokio SSH runtime");
-        let cleartype_gl = cc
-            .gl
-            .as_ref()
-            .and_then(ClearTypeTerminalRenderer::new)
-            .map(|r| Arc::new(Mutex::new(r)));
 
         Self {
             workspace,
@@ -85,7 +79,6 @@ impl GhostDeckApp {
             confirm_exit_open: false,
             confirmed_exit: false,
             toast: None,
-            cleartype_gl,
         }
     }
 
@@ -785,7 +778,6 @@ impl GhostDeckApp {
                             &mut self.term_views,
                             font_size,
                             modal_open,
-                            self.cleartype_gl.as_ref(),
                             &mut pending_close,
                             &mut pending_split,
                             &mut pending_reconnect,
@@ -799,8 +791,8 @@ impl GhostDeckApp {
                     ui.add_space(ui.available_height() * 0.26);
                     ui.label(
                         RichText::new("GhostDeck")
+                            .family(egui::FontFamily::Name("ui_semibold".into()))
                             .size(30.0)
-                            .strong()
                             .color(theme::TEXT_PRIMARY),
                     );
                     ui.add_space(4.0);
@@ -922,9 +914,33 @@ impl GhostDeckApp {
 }
 
 impl eframe::App for GhostDeckApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        theme::BG_CANVAS.to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.capture_window_state(&ctx);
+
+        // Auto-close panes/tabs whose SSH session exited cleanly (logout / exit / remote EOF),
+        // while keeping errored sessions open so connection/auth errors remain visible.
+        let closed_sessions: Vec<Uuid> = self
+            .sessions
+            .iter()
+            .filter_map(|(id, s)| {
+                let st = s.state.lock().ok()?;
+                matches!(st.status, SessionStatus::Disconnected(_)).then_some(*id)
+            })
+            .collect();
+        if !closed_sessions.is_empty() {
+            for sid in closed_sessions {
+                self.close_session(sid);
+            }
+            if self.focused_session().is_none() {
+                self.right_drawer = RightDrawer::None;
+            }
+            ctx.request_repaint();
+        }
 
         // Intercept window close (titlebar X, Alt+F4, taskbar close) if active SSH sessions are open
         if ctx.input(|i| i.viewport().close_requested()) && !self.confirmed_exit {
@@ -1018,12 +1034,7 @@ impl eframe::App for GhostDeckApp {
         }
     }
 
-    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
-        if let (Some(gl), Some(ct)) = (gl, &self.cleartype_gl) {
-            if let Ok(mut renderer) = ct.lock() {
-                renderer.destroy(gl);
-            }
-        }
+    fn on_exit(&mut self) {
         let _ = self.workspace.save();
     }
 }
@@ -1037,7 +1048,6 @@ fn render_pane_node(
     term_views: &mut HashMap<Uuid, TerminalViewState>,
     font_size: f32,
     modal_open: bool,
-    cleartype: Option<&Arc<Mutex<ClearTypeTerminalRenderer>>>,
     pending_close: &mut Option<Uuid>,
     pending_split: &mut Option<(Uuid, SplitAxis)>,
     pending_reconnect: &mut Option<Uuid>,
@@ -1148,7 +1158,6 @@ fn render_pane_node(
                             font_size,
                             is_focused,
                             modal_open,
-                            cleartype,
                         );
                         if clicked {
                             *focused = sid;
@@ -1191,7 +1200,6 @@ fn render_pane_node(
                         term_views,
                         font_size,
                         modal_open,
-                        cleartype,
                         pending_close,
                         pending_split,
                         pending_reconnect,
@@ -1221,7 +1229,6 @@ fn render_pane_node(
                         term_views,
                         font_size,
                         modal_open,
-                        cleartype,
                         pending_close,
                         pending_split,
                         pending_reconnect,
@@ -1251,7 +1258,6 @@ fn render_pane_node(
                         term_views,
                         font_size,
                         modal_open,
-                        cleartype,
                         pending_close,
                         pending_split,
                         pending_reconnect,
@@ -1281,7 +1287,6 @@ fn render_pane_node(
                         term_views,
                         font_size,
                         modal_open,
-                        cleartype,
                         pending_close,
                         pending_split,
                         pending_reconnect,
@@ -1750,5 +1755,183 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     } else {
         let truncated: String = s.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{truncated}…")
+    }
+}
+
+/// Configure native Windows HWND properties to eliminate resize flash/jitter and keep GPU usage low:
+/// - Solid `#0B0D11` background brush matching `theme::BG_CANVAS`
+/// - Native Windows 11 dark DWM mode & rounded corners
+/// - Strip `CS_HREDRAW | CS_VREDRAW`, suppress `WM_ERASEBKGND`, and pin `WM_NCCALCSIZE` top-left
+/// - Pace BOTH `WM_SIZE` and `WM_PAINT` during active border drags to ~60 Hz (with trailing flush
+///   and immediate flush on release) for smooth live resize without 240Hz DX12 ResizeBuffers spikes
+fn configure_win32_window(cc: &eframe::CreationContext<'_>) {
+    #[cfg(not(windows))]
+    {
+        let _ = cc;
+    }
+
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use std::ffi::c_void;
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+        use std::time::Instant;
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMWCP_ROUND, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DwmSetWindowAttribute,
+        };
+        use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, ValidateRect};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CS_HREDRAW, CS_VREDRAW, CallWindowProcW, GCL_STYLE, GCLP_HBRBACKGROUND, GWLP_WNDPROC,
+            GetClassLongPtrW, KillTimer, SIZE_RESTORED, SetClassLongPtrW, SetTimer,
+            SetWindowLongPtrW, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_NCCALCSIZE,
+            WM_PAINT, WM_SIZE, WM_TIMER, WNDPROC, WVR_ALIGNLEFT, WVR_ALIGNTOP,
+        };
+
+        const RESIZE_FLUSH_TIMER_ID: usize = 0x4744_5253; // "GDRS"
+        const MIN_LIVE_RESIZE_INTERVAL_MS: u64 = 16; // ~60 Hz cap during active border drag
+
+        static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+        static IN_SIZE_MOVE: AtomicBool = AtomicBool::new(false);
+        static LAST_RESIZE_MS: AtomicU64 = AtomicU64::new(0);
+        static PENDING_RESIZE_LPARAM: AtomicIsize = AtomicIsize::new(0);
+        static EPOCH: OnceLock<Instant> = OnceLock::new();
+
+        fn now_ms() -> u64 {
+            EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+        }
+
+        unsafe extern "system" fn ghostdeck_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            let orig_ptr = ORIG_WNDPROC.load(Ordering::Acquire);
+            let orig: WNDPROC = if orig_ptr != 0 {
+                Some(unsafe { std::mem::transmute(orig_ptr) })
+            } else {
+                None
+            };
+
+            match msg {
+                WM_ERASEBKGND => return 1,
+                WM_ENTERSIZEMOVE => {
+                    IN_SIZE_MOVE.store(true, Ordering::Release);
+                    PENDING_RESIZE_LPARAM.store(0, Ordering::Release);
+                    LAST_RESIZE_MS.store(0, Ordering::Release);
+                }
+                WM_EXITSIZEMOVE => {
+                    IN_SIZE_MOVE.store(false, Ordering::Release);
+                    unsafe {
+                        let _ = KillTimer(hwnd, RESIZE_FLUSH_TIMER_ID);
+                    }
+                    let res = unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) };
+                    let pending = PENDING_RESIZE_LPARAM.swap(0, Ordering::AcqRel);
+                    if pending != 0 {
+                        unsafe {
+                            CallWindowProcW(orig, hwnd, WM_SIZE, SIZE_RESTORED as usize, pending);
+                        }
+                    }
+                    return res;
+                }
+                WM_TIMER if wparam == RESIZE_FLUSH_TIMER_ID => {
+                    unsafe {
+                        let _ = KillTimer(hwnd, RESIZE_FLUSH_TIMER_ID);
+                    }
+                    let pending = PENDING_RESIZE_LPARAM.swap(0, Ordering::AcqRel);
+                    if pending != 0 {
+                        LAST_RESIZE_MS.store(now_ms(), Ordering::Release);
+                        unsafe {
+                            CallWindowProcW(orig, hwnd, WM_SIZE, SIZE_RESTORED as usize, pending);
+                        }
+                    }
+                    return 0;
+                }
+                WM_PAINT if IN_SIZE_MOVE.load(Ordering::Acquire) => {
+                    // While a deferred WM_SIZE is pending inside the 16ms budget, validate the
+                    // client rect so Windows doesn't trigger extra DX12 Suboptimal/ResizeBuffers passes.
+                    let t = now_ms();
+                    let last = LAST_RESIZE_MS.load(Ordering::Acquire);
+                    if last != 0 && t.saturating_sub(last) < MIN_LIVE_RESIZE_INTERVAL_MS {
+                        unsafe {
+                            ValidateRect(hwnd, std::ptr::null());
+                        }
+                        return 0;
+                    }
+                }
+                WM_SIZE if IN_SIZE_MOVE.load(Ordering::Acquire) && wparam == SIZE_RESTORED as usize => {
+                    let t = now_ms();
+                    let last = LAST_RESIZE_MS.load(Ordering::Acquire);
+                    if last != 0 && t.saturating_sub(last) < MIN_LIVE_RESIZE_INTERVAL_MS {
+                        PENDING_RESIZE_LPARAM.store(lparam, Ordering::Release);
+                        unsafe {
+                            SetTimer(hwnd, RESIZE_FLUSH_TIMER_ID, 18, None);
+                        }
+                        return 0;
+                    }
+                    LAST_RESIZE_MS.store(t, Ordering::Release);
+                    PENDING_RESIZE_LPARAM.store(0, Ordering::Release);
+                    unsafe {
+                        let _ = KillTimer(hwnd, RESIZE_FLUSH_TIMER_ID);
+                    }
+                }
+                WM_NCCALCSIZE if wparam != 0 => {
+                    let res = unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) };
+                    if res == 0 {
+                        return (WVR_ALIGNTOP | WVR_ALIGNLEFT) as LRESULT;
+                    }
+                    return res;
+                }
+                _ => {}
+            }
+
+            unsafe { CallWindowProcW(orig, hwnd, msg, wparam, lparam) }
+        }
+
+        let Ok(handle) = cc.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = win32.hwnd.get() as HWND;
+
+        unsafe {
+            // Match theme::BG_CANVAS (#0B0D11 -> COLORREF 0x00BBGGRR)
+            let brush = CreateSolidBrush(0x0011_0D0B);
+            if !brush.is_null() {
+                SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush as isize);
+            }
+
+            // Stop Win32 from discarding/invalidating top-left client bits on resize
+            let cls_style = GetClassLongPtrW(hwnd, GCL_STYLE);
+            let new_style = cls_style & !((CS_HREDRAW | CS_VREDRAW) as usize);
+            SetClassLongPtrW(hwnd, GCL_STYLE, new_style as isize);
+
+            // Install lightweight WndProc subclass once
+            if ORIG_WNDPROC.load(Ordering::Acquire) == 0 {
+                let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ghostdeck_wndproc as *const () as isize);
+                ORIG_WNDPROC.store(prev, Ordering::Release);
+            }
+
+            let dark_mode: i32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                (&dark_mode as *const i32).cast::<c_void>(),
+                std::mem::size_of::<i32>() as u32,
+            );
+
+            let corner_pref: i32 = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&corner_pref as *const i32).cast::<c_void>(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
     }
 }

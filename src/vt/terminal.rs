@@ -892,6 +892,16 @@ mod tests {
         );
         assert_eq!(ctrl_c, vec![0x03]);
 
+        let ctrl_x = term.encode_key(
+            TerminalKey::Char('x'),
+            TerminalMods {
+                ctrl: true,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(ctrl_x, vec![0x18]);
+
         // Enable DEC mode 2004 (bracketed paste)
         term.write(b"\x1b[?2004h");
         assert!(term.is_bracketed_paste_enabled());

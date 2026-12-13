@@ -13,9 +13,9 @@ pub const CLOSE_HOVER_BG: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
 pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x21, 0x26, 0x34);
 pub const BORDER_STRONG: Color32 = Color32::from_rgb(0x31, 0x38, 0x4C);
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xEC, 0xEF, 0xF6);
-pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xB4, 0xBD, 0xD0);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x8A, 0x94, 0xAA);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF3, 0xF5, 0xFA);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xD0, 0xD7, 0xE5);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x9B, 0xA5, 0xBA);
 
 pub const ACCENT: Color32 = Color32::from_rgb(0x6E, 0x8B, 0xFF);
 pub const ACCENT_SOFT: Color32 = Color32::from_rgb(0x23, 0x2D, 0x4B);
@@ -53,11 +53,12 @@ pub fn apply_theme(ctx: &egui::Context) {
     let mut visuals = Visuals::dark();
 
     visuals.dark_mode = true;
-    // Preserve native Windows ClearType RGB subpixel coverage verbatim in the font atlas
+    // Clean dark-mode typography: light vertical hinting + 1/4-px subpixel binning for smooth
+    // kerning on Inter, paired with tight Gamma(0.66) so small 12-14px text stays open and crisp.
     visuals.text_options.font_hinting = true;
-    visuals.text_options.subpixel_binning = false;
+    visuals.text_options.subpixel_binning = true;
     visuals.text_options.color_transfer_function =
-        egui::epaint::FontColorTransferFunction::Off;
+        egui::epaint::FontColorTransferFunction::Gamma(0.66);
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.panel_fill = BG_CANVAS;
     visuals.window_fill = BG_ELEVATED;
@@ -126,89 +127,99 @@ pub fn apply_theme(ctx: &egui::Context) {
     ctx.tessellation_options_mut(|o| {
         o.round_text_to_pixels = true;
     });
-    crate::ui::cleartype_gl::install_windows_cleartype_ui_rasterizer(ctx);
 }
 
 fn load_windows_fonts(ctx: &egui::Context) {
+    static INTER_VAR_TTF: &[u8] = include_bytes!("../../assets/fonts/Inter-Variable.ttf");
+    static JETBRAINS_MONO_REGULAR_TTF: &[u8] =
+        include_bytes!("../../assets/fonts/JetBrainsMono-Regular.ttf");
+    static JETBRAINS_MONO_BOLD_TTF: &[u8] =
+        include_bytes!("../../assets/fonts/JetBrainsMono-Bold.ttf");
+
     let mut fonts = FontDefinitions::default();
 
-    // Disable symmetric_rendering + preserve_linear_metrics so Windows TrueType bytecode
-    // in segoeui.ttf and consola.ttf actually snaps vertical & horizontal stems to whole pixels!
-    let crisp_tweak = egui::FontTweak {
+    // Light vertical-only hinting preserves Inter & JetBrains Mono's clean geometric curves
+    // without distorting small bowls (a, e, s, o) while snapping baselines cleanly.
+    let light_hinting = egui::epaint::text::HintingTarget::Smooth(
+        egui::epaint::text::SmoothHinting {
+            light: true,
+            symmetric_rendering: true,
+            preserve_linear_metrics: true,
+        },
+    );
+
+    let ui_tweak = egui::FontTweak {
         hinting: Some(true),
-        hinting_target: egui::epaint::text::HintingTarget::Smooth(
-            egui::epaint::text::SmoothHinting {
-                light: false,
-                symmetric_rendering: false,
-                preserve_linear_metrics: false,
-            },
-        ),
+        hinting_target: light_hinting,
+        subpixel_binning: Some(true),
+        coords: egui::epaint::text::VariationCoords::new([
+            (b"wght", 400.0),
+            (b"opsz", 14.0),
+        ]),
+        ..Default::default()
+    };
+
+    let ui_semibold_tweak = egui::FontTweak {
+        hinting: Some(true),
+        hinting_target: light_hinting,
+        subpixel_binning: Some(true),
+        coords: egui::epaint::text::VariationCoords::new([
+            (b"wght", 600.0),
+            (b"opsz", 28.0),
+        ]),
+        ..Default::default()
+    };
+
+    let mono_tweak = egui::FontTweak {
+        hinting: Some(true),
+        hinting_target: light_hinting,
         subpixel_binning: Some(false),
         ..Default::default()
     };
 
-    // Monospace regular (prefer Cascadia Mono -> Consolas)
-    let mono_candidates = [
-        r"C:\Windows\Fonts\CascadiaMono.ttf",
-        r"C:\Windows\Fonts\consola.ttf",
-    ];
-    for path in mono_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut data = FontData::from_owned(bytes);
-            data.tweak = crisp_tweak.clone();
-            fonts
-                .font_data
-                .insert("ghostdeck_mono".to_owned(), data.into());
-            fonts
-                .families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .insert(0, "ghostdeck_mono".to_owned());
-            break;
-        }
-    }
+    // Embedded Inter (Regular 400 Text + SemiBold 600 Display) — crisp dark-mode UI sans
+    let mut ui_data = FontData::from_static(INTER_VAR_TTF);
+    ui_data.tweak = ui_tweak;
+    fonts
+        .font_data
+        .insert("ghostdeck_ui".to_owned(), ui_data.into());
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "ghostdeck_ui".to_owned());
 
-    // Real bold monospace font (avoids fuzzy faux-bold double-drawing in terminal cells)
-    let mono_bold_candidates = [
-        r"C:\Windows\Fonts\consolab.ttf",
-        r"C:\Windows\Fonts\CascadiaMono.ttf",
-        r"C:\Windows\Fonts\consola.ttf",
-    ];
-    for path in mono_bold_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut data = FontData::from_owned(bytes);
-            data.tweak = crisp_tweak.clone();
-            fonts
-                .font_data
-                .insert("ghostdeck_mono_bold".to_owned(), data.into());
-            fonts.families.insert(
-                FontFamily::Name("mono_bold".into()),
-                vec!["ghostdeck_mono_bold".to_owned()],
-            );
-            break;
-        }
-    }
+    let mut ui_sb_data = FontData::from_static(INTER_VAR_TTF);
+    ui_sb_data.tweak = ui_semibold_tweak;
+    fonts
+        .font_data
+        .insert("ghostdeck_ui_semibold".to_owned(), ui_sb_data.into());
+    fonts.families.insert(
+        FontFamily::Name("ui_semibold".into()),
+        vec!["ghostdeck_ui_semibold".to_owned()],
+    );
 
-    // Prefer static Segoe UI over variable SegUIVar for sharper hinting on Windows
-    let ui_candidates = [
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\SegUIVar.ttf",
-    ];
-    for path in ui_candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut data = FontData::from_owned(bytes);
-            data.tweak = crisp_tweak.clone();
-            fonts
-                .font_data
-                .insert("ghostdeck_ui".to_owned(), data.into());
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .insert(0, "ghostdeck_ui".to_owned());
-            break;
-        }
-    }
+    // Embedded JetBrains Mono (Regular + Bold) — clean tall x-height monospace for badges & terminal
+    let mut mono_data = FontData::from_static(JETBRAINS_MONO_REGULAR_TTF);
+    mono_data.tweak = mono_tweak.clone();
+    fonts
+        .font_data
+        .insert("ghostdeck_mono".to_owned(), mono_data.into());
+    fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .insert(0, "ghostdeck_mono".to_owned());
+
+    let mut mono_bold_data = FontData::from_static(JETBRAINS_MONO_BOLD_TTF);
+    mono_bold_data.tweak = mono_tweak;
+    fonts
+        .font_data
+        .insert("ghostdeck_mono_bold".to_owned(), mono_bold_data.into());
+    fonts.families.insert(
+        FontFamily::Name("mono_bold".into()),
+        vec!["ghostdeck_mono_bold".to_owned()],
+    );
 
     ctx.set_fonts(fonts);
 }

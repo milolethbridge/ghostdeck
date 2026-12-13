@@ -1,6 +1,6 @@
 //! GPU-accelerated terminal canvas rendering directly from `libghostty-vt` snapshots.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use egui::{
@@ -9,7 +9,6 @@ use egui::{
 };
 
 use crate::ssh::SessionHandle;
-use crate::ui::cleartype_gl::{ClearTypeFrame, ClearTypeTerminalRenderer, GlyphDrawCmd};
 use crate::ui::theme;
 use crate::vt::{CursorShape, Rgb, TerminalKey, TerminalMods, TerminalSnapshot};
 
@@ -81,7 +80,6 @@ pub fn show_terminal_pane(
     font_size: f32,
     is_focused: bool,
     modal_open: bool,
-    cleartype: Option<&Arc<Mutex<ClearTypeTerminalRenderer>>>,
 ) -> bool {
     let available = ui.available_size();
     let (rect, response) = ui.allocate_exact_size(available, Sense::click_and_drag());
@@ -92,19 +90,12 @@ pub fn show_terminal_pane(
     let bold_font_id = FontId::new(font_size, egui::FontFamily::Name("mono_bold".into()));
     let ppp = ui.ctx().pixels_per_point().max(1.0);
     let snap_px = |v: f32| (v * ppp).round() / ppp;
-    let font_size_px = (font_size * ppp).round() as u32;
 
-    // Prefer native Windows GDI ClearType exact integer cell metrics (zero fractional advance jitter)
-    let (cell_w, cell_h) = if let Some(ct) = cleartype {
-        let m = ct.lock().unwrap().ensure_font_size(font_size_px);
-        (m.cell_w as f32 / ppp, m.cell_h as f32 / ppp)
-    } else {
-        ui.fonts_mut(|f| {
-            let w = f.glyph_width(&font_id, 'W').max(6.0);
-            let h = snap_px((f.row_height(&font_id).max(13.0) * 1.15).ceil());
-            (w, h)
-        })
-    };
+    let (cell_w, cell_h) = ui.fonts_mut(|f| {
+        let w = snap_px(f.glyph_width(&font_id, 'W').max(6.0));
+        let h = snap_px((f.row_height(&font_id).max(13.0) * 1.15).ceil());
+        (w, h)
+    });
 
     let pad_x_px = (10.0 * ppp).round() as i32;
     let pad_y_px = (8.0 * ppp).round() as i32;
@@ -211,8 +202,8 @@ pub fn show_terminal_pane(
         }
     }
 
-    // Keyboard input when focused and no modal is intercepting
-    if is_focused && !modal_open {
+    // Keyboard input when focused and no modal or text input widget is intercepting
+    if is_focused && !modal_open && !ui.ctx().egui_wants_keyboard_input() {
         let events = ui.input(|i| i.events.clone());
         let mut to_send: Vec<u8> = Vec::new();
         let mut handled_copy = false;
@@ -315,6 +306,40 @@ pub fn show_terminal_pane(
                         to_send.extend_from_slice(text.as_bytes());
                     }
                 }
+                Event::Copy => {
+                    // egui-winit translates Ctrl+C into Event::Copy without emitting Event::Key.
+                    // Forward as terminal Ctrl+C (SIGINT / \x03); Ctrl+Shift+C handles clipboard copy.
+                    let encoded = {
+                        let mut term = session.terminal.lock().unwrap();
+                        term.scroll_to_bottom();
+                        term.encode_key(
+                            TerminalKey::Char('c'),
+                            TerminalMods {
+                                ctrl: true,
+                                ..Default::default()
+                            },
+                            None,
+                        )
+                    };
+                    to_send.extend_from_slice(&encoded);
+                }
+                Event::Cut => {
+                    // egui-winit translates Ctrl+X into Event::Cut without emitting Event::Key.
+                    // Forward as terminal Ctrl+X (\x18) for nano, vim, emacs, readline, etc.
+                    let encoded = {
+                        let mut term = session.terminal.lock().unwrap();
+                        term.scroll_to_bottom();
+                        term.encode_key(
+                            TerminalKey::Char('x'),
+                            TerminalMods {
+                                ctrl: true,
+                                ..Default::default()
+                            },
+                            None,
+                        )
+                    };
+                    to_send.extend_from_slice(&encoded);
+                }
                 Event::Paste(text) => {
                     let encoded = {
                         let mut term = session.terminal.lock().unwrap();
@@ -355,34 +380,6 @@ pub fn show_terminal_pane(
     let default_bg = to_color32(snapshot.default_bg);
     painter.rect_filled(rect, 0.0, default_bg);
 
-    let block_cursor_cell = if is_focused
-        && snapshot.cursor.visible
-        && snapshot.cursor.in_viewport
-        && matches!(snapshot.cursor.shape, CursorShape::Block)
-    {
-        Some((snapshot.cursor.x as usize, snapshot.cursor.y as usize))
-    } else {
-        None
-    };
-
-    // Draw solid block cursor behind ClearType text so the character under the cursor stays sharp
-    if let Some((cx_col, cy_row)) = block_cursor_cell {
-        let cx = origin.x + cx_col as f32 * cell_w;
-        let cy = origin.y + cy_row as f32 * cell_h;
-        let cur_col = to_color32(snapshot.cursor.color);
-        painter.rect_filled(
-            Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cell_w, cell_h)),
-            0.0,
-            cur_col,
-        );
-    }
-
-    let mut ct_glyphs: Vec<GlyphDrawCmd> = if cleartype.is_some() {
-        Vec::with_capacity(2048)
-    } else {
-        Vec::new()
-    };
-
     for (row_idx, row) in snapshot.grid.iter().enumerate() {
         let y = origin.y + row_idx as f32 * cell_h;
         let mut col_idx = 0usize;
@@ -410,60 +407,7 @@ pub fn show_terminal_pane(
                 fg = dim_color(fg);
             }
 
-            if cleartype.is_some() {
-                let span_cols: u8 = if cell.wide { 2 } else { 1 };
-                let x = origin.x + col_idx as f32 * cell_w;
-                let w = span_cols as f32 * cell_w;
-
-                if let Some(bg_col) = bg {
-                    if block_cursor_cell != Some((col_idx, row_idx)) {
-                        painter.rect_filled(
-                            Rect::from_min_size(Pos2::new(x, y), Vec2::new(w, cell_h)),
-                            0.0,
-                            bg_col,
-                        );
-                    }
-                }
-
-                if !cell.text.is_empty() && cell.text != " " {
-                    let glyph_fg = if block_cursor_cell == Some((col_idx, row_idx)) {
-                        default_bg
-                    } else {
-                        fg
-                    };
-                    ct_glyphs.push(GlyphDrawCmd {
-                        col: col_idx as u16,
-                        row: row_idx as u16,
-                        span_cols,
-                        text: cell.text.clone(),
-                        bold: cell.bold,
-                        fg: [
-                            glyph_fg.r() as f32 / 255.0,
-                            glyph_fg.g() as f32 / 255.0,
-                            glyph_fg.b() as f32 / 255.0,
-                        ],
-                    });
-                }
-
-                if cell.underline {
-                    let uy = y + cell_h - 2.0;
-                    painter.line_segment(
-                        [Pos2::new(x, uy), Pos2::new(x + w, uy)],
-                        Stroke::new(1.0, fg),
-                    );
-                }
-                if cell.strikethrough {
-                    let sy = y + cell_h * 0.52;
-                    painter.line_segment(
-                        [Pos2::new(x, sy), Pos2::new(x + w, sy)],
-                        Stroke::new(1.0, fg),
-                    );
-                }
-                col_idx += 1;
-                continue;
-            }
-
-            // Fallback egui::Painter batched text path (non-Windows / software GL)
+            // Batched egui::Painter text runs
             let start_col = col_idx;
             let mut run_text = String::new();
             let mut span_cols = 0usize;
@@ -554,30 +498,7 @@ pub fn show_terminal_pane(
         }
     }
 
-    // Native Windows ClearType RGB subpixel OpenGL dual-source blend text pass
-    if let Some(ct) = cleartype {
-        if !ct_glyphs.is_empty() {
-            let ct_arc = Arc::clone(ct);
-            let frame = ClearTypeFrame {
-                font_size_px,
-                pad_x_px,
-                pad_y_px,
-                glyphs: ct_glyphs,
-            };
-            let cb = egui::PaintCallback {
-                rect,
-                callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, gl_painter| {
-                    let vp = info.viewport_in_pixels();
-                    if let Ok(mut renderer) = ct_arc.lock() {
-                        renderer.paint(gl_painter.gl(), vp.width_px, vp.height_px, &frame);
-                    }
-                })),
-            };
-            painter.add(cb);
-        }
-    }
-
-    // Draw non-block cursors (Bar / Underline / Hollow / unfocused) on top of text
+    // Draw terminal cursor on top of text
     if snapshot.cursor.visible && snapshot.cursor.in_viewport {
         let cx = origin.x + snapshot.cursor.x as f32 * cell_w;
         let cy = origin.y + snapshot.cursor.y as f32 * cell_h;
@@ -614,10 +535,7 @@ pub fn show_terminal_pane(
                     painter.rect_stroke(cur_rect, 1.0, Stroke::new(1.2, cur_col), StrokeKind::Inside);
                 }
                 CursorShape::Block => {
-                    // Already painted behind text above (or fallback overlay if ClearType inactive)
-                    if cleartype.is_none() {
-                        painter.rect_filled(cur_rect, 1.0, cur_col.gamma_multiply(0.35));
-                    }
+                    painter.rect_filled(cur_rect, 0.0, cur_col.gamma_multiply(0.45));
                 }
             }
         }
