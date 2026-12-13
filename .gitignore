@@ -1,0 +1,6 @@
+/target
+/vendor
+*.pdb
+*.log
+.DS_Store
+Thumbs.db

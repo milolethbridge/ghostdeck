@@ -1,0 +1,49 @@
+[package]
+name = "ghostdeck"
+version = "0.1.0"
+edition = "2024"
+description = "Minimalist native Windows SSH connection manager powered by libghostty-vt"
+license = "MIT"
+repository = "https://github.com/milolethbridge/ghostdeck"
+readme = "README.md"
+
+[[bin]]
+name = "ghostdeck"
+path = "src/main.rs"
+
+[dependencies]
+# Native GPU GUI framework (DX12 via wgpu on Windows, zero WebView)
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "system_fonts", "clipboard"] }
+egui = "0.38"
+
+# Async runtime & SSH / SFTP stack (using ring crypto backend for clean MinGW/MSVC builds)
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "fs"] }
+russh = { version = "0.66", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = "4.0"
+
+# Serialization, config, utils
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+uuid = { version = "1", features = ["v4", "serde"] }
+dirs = "6"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rfd = "0.15"
+arboard = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
