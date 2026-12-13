@@ -234,6 +234,9 @@ pub fn show_terminal_pane(
                         if *key == Key::B && !modifiers.shift {
                             continue;
                         }
+                        if matches!(*key, Key::Num0 | Key::Plus | Key::Equals | Key::Minus) {
+                            continue;
+                        }
                         if modifiers.shift && *key == Key::C {
                             handled_copy = true;
                             continue;

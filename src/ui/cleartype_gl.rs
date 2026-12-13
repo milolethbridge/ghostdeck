@@ -37,15 +37,17 @@ pub struct CellMetricsPx {
 #[cfg(windows)]
 mod gdi_raster {
     use super::CellMetricsPx;
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Foundation::{RECT, SIZE};
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
         CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS,
-        DeleteDC, DeleteObject, ETO_OPAQUE, ExtTextOutW, FF_MODERN, FIXED_PITCH, FW_BOLD,
-        FW_NORMAL, GetTextMetricsW, HBITMAP, HDC, HFONT, OPAQUE, OUT_TT_PRECIS, SelectObject,
-        SetBkColor, SetBkMode, SetTextColor, TEXTMETRICW,
+        DeleteDC, DeleteObject, ETO_OPAQUE, ExtTextOutW, FF_MODERN, FF_SWISS, FIXED_PITCH,
+        FW_BOLD, FW_NORMAL, GetTextExtentPoint32W, GetTextMetricsW, HBITMAP, HDC, HFONT, OPAQUE,
+        OUT_TT_PRECIS, SelectObject, SetBkColor, SetBkMode, SetTextColor, TEXTMETRICW,
+        VARIABLE_PITCH,
     };
 
     pub struct GdiClearTypeRasterizer {
@@ -232,6 +234,298 @@ mod gdi_raster {
                 DeleteDC(self.hdc);
             }
         }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum UiFontKind {
+        Proportional,
+        Monospace,
+        MonoBold,
+    }
+
+    struct CachedFont {
+        hfont: HFONT,
+        ascent: i32,
+        height: i32,
+    }
+
+    /// Windows GDI `CLEARTYPE_QUALITY` glyph rasterizer for the entire egui UI
+    /// (sidebar, tabs, titlebar, welcome screen, buttons, modals, drawers).
+    pub struct GdiUiClearTypeRasterizer {
+        hdc: HDC,
+        dib: HBITMAP,
+        bits: *mut u8,
+        dib_w: i32,
+        dib_h: i32,
+        fonts: HashMap<(UiFontKind, u32), CachedFont>,
+        mono_face: &'static str,
+    }
+
+    // SAFETY: Protected behind a Mutex; all GDI handles are owned exclusively by this struct.
+    unsafe impl Send for GdiUiClearTypeRasterizer {}
+
+    impl GdiUiClearTypeRasterizer {
+        pub fn new() -> Option<Self> {
+            unsafe {
+                let hdc = CreateCompatibleDC(null_mut());
+                if hdc.is_null() {
+                    return None;
+                }
+                let dib_w = 96i32;
+                let dib_h = 96i32;
+                let mut bmi: BITMAPINFO = std::mem::zeroed();
+                bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                bmi.bmiHeader.biWidth = dib_w;
+                bmi.bmiHeader.biHeight = -dib_h; // top-down DIB
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+
+                let mut bits_ptr: *mut c_void = null_mut();
+                let dib = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, null_mut(), 0);
+                if dib.is_null() || bits_ptr.is_null() {
+                    DeleteDC(hdc);
+                    return None;
+                }
+
+                SelectObject(hdc, dib as *mut c_void);
+                SetBkMode(hdc, OPAQUE as i32);
+                SetBkColor(hdc, 0x0000_0000);
+                SetTextColor(hdc, 0x00FF_FFFF);
+
+                let mono_face = if std::path::Path::new(r"C:\Windows\Fonts\CascadiaMono.ttf").exists() {
+                    "Cascadia Mono"
+                } else {
+                    "Consolas"
+                };
+
+                Some(Self {
+                    hdc,
+                    dib,
+                    bits: bits_ptr as *mut u8,
+                    dib_w,
+                    dib_h,
+                    fonts: HashMap::new(),
+                    mono_face,
+                })
+            }
+        }
+
+        fn font_for(&mut self, kind: UiFontKind, size_px: u32) -> Option<(HFONT, i32, i32)> {
+            let size_px = size_px.clamp(8, 64);
+            if let Some(c) = self.fonts.get(&(kind, size_px)) {
+                return Some((c.hfont, c.ascent, c.height));
+            }
+            let (face, weight, pitch) = match kind {
+                UiFontKind::Proportional => ("Segoe UI", FW_NORMAL as i32, VARIABLE_PITCH | FF_SWISS),
+                UiFontKind::Monospace => (self.mono_face, FW_NORMAL as i32, FIXED_PITCH | FF_MODERN),
+                UiFontKind::MonoBold => (self.mono_face, FW_BOLD as i32, FIXED_PITCH | FF_MODERN),
+            };
+            let face_wide: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                let hfont = CreateFontW(
+                    -(size_px as i32),
+                    0,
+                    0,
+                    0,
+                    weight,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET as u32,
+                    OUT_TT_PRECIS as u32,
+                    CLIP_DEFAULT_PRECIS as u32,
+                    CLEARTYPE_QUALITY as u32,
+                    pitch as u32,
+                    face_wide.as_ptr(),
+                );
+                if hfont.is_null() {
+                    return None;
+                }
+                SelectObject(self.hdc, hfont as *mut c_void);
+                let mut tm: TEXTMETRICW = std::mem::zeroed();
+                if GetTextMetricsW(self.hdc, &mut tm) == 0 {
+                    DeleteObject(hfont as *mut c_void);
+                    return None;
+                }
+                let ascent = tm.tmAscent;
+                let height = tm.tmHeight;
+                self.fonts.insert(
+                    (kind, size_px),
+                    CachedFont {
+                        hfont,
+                        ascent,
+                        height,
+                    },
+                );
+                Some((hfont, ascent, height))
+            }
+        }
+
+        pub fn rasterize_ui_glyph(
+            &mut self,
+            cluster: &str,
+            kind: UiFontKind,
+            size_px: u32,
+        ) -> Option<egui::epaint::text::RasterizedGlyph> {
+            let (hfont, ascent, height) = self.font_for(kind, size_px)?;
+            let utf16: Vec<u16> = cluster.encode_utf16().collect();
+            if utf16.is_empty() {
+                return None;
+            }
+
+            let pad_x = 4i32;
+            let pad_y = 2i32;
+
+            unsafe {
+                SelectObject(self.hdc, hfont as *mut c_void);
+                let mut sz: SIZE = std::mem::zeroed();
+                if GetTextExtentPoint32W(self.hdc, utf16.as_ptr(), utf16.len() as i32, &mut sz) == 0 {
+                    return None;
+                }
+                let advance_px = sz.cx.max(1) as f32;
+                let draw_w = (sz.cx + pad_x * 2 + 2).min(self.dib_w);
+                let draw_h = (height.max(sz.cy) + pad_y * 2 + 2).min(self.dib_h);
+                if draw_w <= 0 || draw_h <= 0 {
+                    return None;
+                }
+
+                let clear_rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: draw_w,
+                    bottom: draw_h,
+                };
+                ExtTextOutW(
+                    self.hdc,
+                    pad_x,
+                    pad_y,
+                    ETO_OPAQUE,
+                    &clear_rect,
+                    utf16.as_ptr(),
+                    utf16.len() as u32,
+                    null(),
+                );
+
+                // Find tight bounding box of non-zero ClearType subpixels
+                let stride = (self.dib_w as usize) * 4;
+                let src = std::slice::from_raw_parts(self.bits, stride * (self.dib_h as usize));
+                let mut min_x = draw_w as usize;
+                let mut min_y = draw_h as usize;
+                let mut max_x = 0usize;
+                let mut max_y = 0usize;
+                let mut any = false;
+
+                for y in 0..draw_h as usize {
+                    let row = &src[y * stride..y * stride + (draw_w as usize) * 4];
+                    for x in 0..draw_w as usize {
+                        let b = row[x * 4];
+                        let g = row[x * 4 + 1];
+                        let r = row[x * 4 + 2];
+                        if r > 0 || g > 0 || b > 0 {
+                            any = true;
+                            if x < min_x { min_x = x; }
+                            if x > max_x { max_x = x; }
+                            if y < min_y { min_y = y; }
+                            if y > max_y { max_y = y; }
+                        }
+                    }
+                }
+
+                if !any {
+                    return None;
+                }
+
+                let crop_w = max_x - min_x + 1;
+                let crop_h = max_y - min_y + 1;
+                let mut pixels = Vec::with_capacity(crop_w * crop_h);
+                for y in min_y..=max_y {
+                    let row = &src[y * stride..y * stride + (draw_w as usize) * 4];
+                    for x in min_x..=max_x {
+                        let b = row[x * 4];
+                        let g = row[x * 4 + 1];
+                        let r = row[x * 4 + 2];
+                        // Premultiplied RGB ClearType subpixel coverage with luminance alpha
+                        // (color_transfer_function = Off preserves R,G,B subpixel coverage intact in the egui atlas)
+                        let alpha = ((77u16 * r as u16 + 150u16 * g as u16 + 29u16 * b as u16 + 128) >> 8) as u8;
+                        pixels.push(egui::Color32::from_rgba_premultiplied(r, g, b, alpha));
+                    }
+                }
+
+                Some(egui::epaint::text::RasterizedGlyph {
+                    bitmap: egui::epaint::text::GlyphBitmap {
+                        image: egui::ColorImage::new([crop_w, crop_h], pixels),
+                        offset_px: egui::vec2(
+                            (min_x as i32 - pad_x) as f32,
+                            (min_y as i32 - pad_y - ascent) as f32,
+                        ),
+                        is_color: false,
+                    },
+                    advance_px,
+                })
+            }
+        }
+    }
+
+    impl Drop for GdiUiClearTypeRasterizer {
+        fn drop(&mut self) {
+            unsafe {
+                for (_, c) in self.fonts.drain() {
+                    DeleteObject(c.hfont as *mut c_void);
+                }
+                DeleteObject(self.dib as *mut c_void);
+                DeleteDC(self.hdc);
+            }
+        }
+    }
+}
+
+/// Register a priority Windows ClearType `GlyphRasterizer` with egui so the entire UI
+/// (sidebar, tabs, titlebar, welcome screen, buttons, modals, drawers) renders with
+/// native Windows ClearType RGB subpixel anti-aliasing instead of grayscale outlines.
+pub fn install_windows_cleartype_ui_rasterizer(ctx: &egui::Context) {
+    #[cfg(not(windows))]
+    {
+        let _ = ctx;
+    }
+
+    #[cfg(windows)]
+    {
+        let Some(state) = gdi_raster::GdiUiClearTypeRasterizer::new() else {
+            return;
+        };
+        let state = std::sync::Mutex::new(state);
+        let rasterizer = egui::epaint::text::GlyphRasterizer::new(
+            "ghostdeck::win_cleartype_ui",
+            move |req: &egui::epaint::text::GlyphRasterizerRequest<'_>| {
+                // Only handle standard printable Latin / punctuation glyphs; leave spaces and
+                // Unicode UI icons (◧, ☰, ◫, ⬓, ●, ▸, ▾) to the fallback outline fonts.
+                let mut chars = req.cluster.chars();
+                let ch = chars.next()?;
+                if chars.next().is_some() {
+                    return None;
+                }
+                let supported = ('!'..='~').contains(&ch)
+                    || matches!(ch, '·' | '…' | '×' | '–' | '—' | '£' | '€' | '°' | '•');
+                if !supported {
+                    return None;
+                }
+                let kind = match req.family {
+                    egui::FontFamily::Proportional => gdi_raster::UiFontKind::Proportional,
+                    egui::FontFamily::Monospace => gdi_raster::UiFontKind::Monospace,
+                    egui::FontFamily::Name(n) if n.as_ref() == "mono_bold" => {
+                        gdi_raster::UiFontKind::MonoBold
+                    }
+                    _ => return None,
+                };
+                let size_px = req.font_size_px.round().max(8.0) as u32;
+                let mut guard = state.lock().ok()?;
+                guard.rasterize_ui_glyph(req.cluster, kind, size_px)
+            },
+        )
+        .with_priority(egui::epaint::text::FontPriority::Highest);
+
+        ctx.add_glyph_rasterizer(rasterizer);
     }
 }
 

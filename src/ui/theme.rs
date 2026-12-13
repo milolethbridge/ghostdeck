@@ -53,11 +53,11 @@ pub fn apply_theme(ctx: &egui::Context) {
     let mut visuals = Visuals::dark();
 
     visuals.dark_mode = true;
-    // Crisp, pixel-aligned dark-mode Windows typography (avoid halo bloat on 96 DPI)
+    // Preserve native Windows ClearType RGB subpixel coverage verbatim in the font atlas
     visuals.text_options.font_hinting = true;
     visuals.text_options.subpixel_binning = false;
     visuals.text_options.color_transfer_function =
-        egui::epaint::FontColorTransferFunction::Gamma(0.76);
+        egui::epaint::FontColorTransferFunction::Off;
     visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.panel_fill = BG_CANVAS;
     visuals.window_fill = BG_ELEVATED;
@@ -126,6 +126,7 @@ pub fn apply_theme(ctx: &egui::Context) {
     ctx.tessellation_options_mut(|o| {
         o.round_text_to_pixels = true;
     });
+    crate::ui::cleartype_gl::install_windows_cleartype_ui_rasterizer(ctx);
 }
 
 fn load_windows_fonts(ctx: &egui::Context) {
