@@ -6,14 +6,14 @@
   IgnorableNamespaces="uap rescap">
 
   <Identity
-    Name="MiloLethbridge.GhostDeck"
-    Publisher="CN=MiloLethbridge"
+    Name="MiloSheppard.GhostDeck"
+    Publisher="CN=MiloSheppard"
     Version="0.1.0.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
     <DisplayName>GhostDeck</DisplayName>
-    <PublisherDisplayName>Milo Lethbridge</PublisherDisplayName>
+    <PublisherDisplayName>Milo Sheppard</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
 
