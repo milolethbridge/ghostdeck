@@ -500,15 +500,19 @@ impl GhostDeckApp {
                 }
                 SidebarAction::EditHost(id) => {
                     self.editor = NodeEditorState::edit_host(&self.workspace, id);
+                    ctx.request_repaint();
                 }
                 SidebarAction::EditGroup(id) => {
                     self.editor = NodeEditorState::edit_group(&self.workspace, id);
+                    ctx.request_repaint();
                 }
                 SidebarAction::NewHostIn(parent) => {
                     self.editor = Some(NodeEditorState::new_host(parent));
+                    ctx.request_repaint();
                 }
                 SidebarAction::NewGroupIn(parent) => {
                     self.editor = Some(NodeEditorState::new_group(parent));
+                    ctx.request_repaint();
                 }
                 SidebarAction::DeleteNode(id) => {
                     self.workspace.remove_node(id);
@@ -589,14 +593,18 @@ impl GhostDeckApp {
                     ui.add_space(20.0);
 
                     ui.horizontal(|ui| {
-                        ui.add_space((ui.available_width() - 340.0).max(0.0) * 0.5);
+                        let total_btn_w = 390.0;
+                        let pad = ((ui.available_width() - total_btn_w) * 0.5).max(0.0);
+                        ui.add_space(pad);
                         if ui.button("Quick Connect (Ctrl+K)").clicked() {
                             self.palette.open = true;
                             self.palette.query.clear();
                             self.palette.just_opened = true;
+                            ctx.request_repaint();
                         }
                         if ui.button("+ New Host").clicked() {
                             self.editor = Some(NodeEditorState::new_host(None));
+                            ctx.request_repaint();
                         }
                         if ui.button("Import ~/.ssh/config").clicked() {
                             self.import_ssh_config(&ctx);
@@ -604,38 +612,44 @@ impl GhostDeckApp {
                     });
 
                     ui.add_space(26.0);
-                    egui::Frame::new()
-                        .fill(theme::BG_SIDEBAR)
-                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                        .corner_radius(8)
-                        .inner_margin(Margin::symmetric(18, 12))
-                        .show(ui, |ui| {
-                            egui::Grid::new("shortcuts_hint")
-                                .num_columns(2)
-                                .spacing([20.0, 5.0])
-                                .show(ui, |ui| {
-                                    for (k, v) in [
-                                        ("Ctrl+K", "Quick connect / command palette"),
-                                        ("Ctrl+B", "Toggle connection tree"),
-                                        ("Ctrl+Shift+D / E", "Split active session right / down"),
-                                        ("Ctrl+Shift+C / V", "Copy selection / bracketed paste"),
-                                        ("Ctrl + / -", "Zoom terminal font"),
-                                    ] {
-                                        ui.label(
-                                            RichText::new(k)
-                                                .monospace()
-                                                .size(11.5)
-                                                .color(theme::STATUS_CYAN),
-                                        );
-                                        ui.label(
-                                            RichText::new(v)
-                                                .size(11.5)
-                                                .color(theme::TEXT_SECONDARY),
-                                        );
-                                        ui.end_row();
-                                    }
-                                });
-                        });
+                    ui.horizontal(|ui| {
+                        let card_w = 410.0;
+                        let pad = ((ui.available_width() - card_w) * 0.5).max(0.0);
+                        ui.add_space(pad);
+                        egui::Frame::new()
+                            .fill(theme::BG_SIDEBAR)
+                            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                            .corner_radius(8)
+                            .inner_margin(Margin::symmetric(18, 12))
+                            .show(ui, |ui| {
+                                ui.set_min_width(card_w - 36.0);
+                                egui::Grid::new("shortcuts_hint")
+                                    .num_columns(2)
+                                    .spacing([20.0, 5.0])
+                                    .show(ui, |ui| {
+                                        for (k, v) in [
+                                            ("Ctrl+K", "Quick connect / command palette"),
+                                            ("Ctrl+B", "Toggle connection tree"),
+                                            ("Ctrl+Shift+D / E", "Split active session right / down"),
+                                            ("Ctrl+Shift+C / V", "Copy selection / bracketed paste"),
+                                            ("Ctrl + / -", "Zoom terminal font"),
+                                        ] {
+                                            ui.label(
+                                                RichText::new(k)
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(theme::STATUS_CYAN),
+                                            );
+                                            ui.label(
+                                                RichText::new(v)
+                                                    .size(11.5)
+                                                    .color(theme::TEXT_SECONDARY),
+                                            );
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    });
                 });
             });
 
@@ -664,7 +678,20 @@ impl eframe::App for GhostDeckApp {
         self.handle_global_shortcuts(&ctx);
 
         let all_sessions: Vec<Arc<SessionHandle>> = self.sessions.values().cloned().collect();
-        let prompt_open = show_session_prompts(&ctx, &all_sessions, &mut self.auth_ui);
+        let has_session_prompt = all_sessions.iter().any(|s| {
+            let st = s.state.lock().unwrap();
+            st.host_key_prompt.is_some() || st.password_prompt.is_some()
+        });
+        let modal_open = has_session_prompt || self.palette.open || self.editor.is_some();
+
+        // Render base workspace panels first so modals triggered by panel clicks appear on the same frame
+        self.render_top_bar(ui);
+        self.render_sidebar(ui);
+        self.render_right_drawer(ui);
+        self.render_center(ui, modal_open);
+
+        // Render active modals in Foreground order above all panels
+        let _prompt_open = show_session_prompts(&ctx, &all_sessions, &mut self.auth_ui);
 
         let palette_action = show_command_palette(&ctx, &mut self.palette, &self.workspace);
         if let Some(act) = palette_action {
@@ -681,15 +708,10 @@ impl eframe::App for GhostDeckApp {
             let should_close = show_node_editor(&ctx, &mut editor, &mut self.workspace);
             if !should_close {
                 self.editor = Some(editor);
+            } else {
+                ctx.request_repaint();
             }
         }
-
-        let modal_open = prompt_open || self.palette.open || self.editor.is_some();
-
-        self.render_top_bar(ui);
-        self.render_sidebar(ui);
-        self.render_right_drawer(ui);
-        self.render_center(ui, modal_open);
 
         // Transient status toast
         if let Some((ref msg, until)) = self.toast {

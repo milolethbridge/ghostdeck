@@ -74,7 +74,9 @@ pub fn show_command_palette(
 
     let mut enter_pressed = ctx.input(|i| i.key_pressed(Key::Enter));
 
+    paint_modal_scrim(ctx, "palette_scrim");
     egui::Window::new("Quick Connect")
+        .order(egui::Order::Foreground)
         .title_bar(false)
         .collapsible(false)
         .resizable(false)
@@ -413,7 +415,13 @@ pub fn show_node_editor(
         .map(|(id, name, _, _)| (id, name))
         .collect();
 
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        return true;
+    }
+
+    paint_modal_scrim(ctx, "editor_scrim");
     egui::Window::new(title)
+        .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(true)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -525,10 +533,15 @@ pub fn show_node_editor(
                                 } else {
                                     "Optional - stored via Windows Credential Manager"
                                 };
+                                let pw_width = if editor.has_saved_password && !editor.clear_saved_password {
+                                    265.0
+                                } else {
+                                    320.0
+                                };
                                 ui.add(
                                     egui::TextEdit::singleline(&mut editor.password_input)
                                         .password(true)
-                                        .desired_width(250.0)
+                                        .desired_width(pw_width)
                                         .hint_text(pw_hint),
                                 );
                                 if editor.has_saved_password && !editor.clear_saved_password {
@@ -651,18 +664,18 @@ pub fn show_node_editor(
                         });
                     ui.add(
                         egui::TextEdit::singleline(&mut editor.new_fwd_bind_port)
-                            .desired_width(60.0)
+                            .desired_width(82.0)
                             .hint_text("Local port"),
                     );
                     ui.label("->");
                     ui.add(
                         egui::TextEdit::singleline(&mut editor.new_fwd_target_host)
-                            .desired_width(110.0)
+                            .desired_width(115.0)
                             .hint_text("127.0.0.1"),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut editor.new_fwd_target_port)
-                            .desired_width(60.0)
+                            .desired_width(86.0)
                             .hint_text("Remote port"),
                     );
                     if ui.small_button("+ Add").clicked() {
@@ -709,12 +722,20 @@ pub fn show_node_editor(
             ui.separator();
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let can_save = !editor.name.trim().is_empty()
-                        && (is_group || !editor.hostname.trim().is_empty());
+                    let can_save = if is_group {
+                        !editor.name.trim().is_empty()
+                    } else {
+                        !editor.hostname.trim().is_empty()
+                    };
                     if ui
                         .add_enabled(can_save, egui::Button::new("Save"))
                         .clicked()
                     {
+                        let effective_name = if editor.name.trim().is_empty() {
+                            editor.hostname.trim().to_string()
+                        } else {
+                            editor.name.trim().to_string()
+                        };
                         // Persist or clear password in Windows Credential Manager (never in TOML)
                         let mut final_cred_key = if editor.has_saved_password && !editor.clear_saved_password {
                             Some(editor.credential_key.clone())
@@ -742,28 +763,28 @@ pub fn show_node_editor(
                         let settings = editor.build_settings(final_cred_key);
                         match editor.target {
                             EditorTarget::NewHost { parent_group } => {
-                                let mut h = HostNode::new(editor.name.trim(), editor.hostname.trim());
+                                let mut h = HostNode::new(effective_name, editor.hostname.trim());
                                 h.notes = editor.notes.clone();
                                 h.overrides = settings;
                                 workspace.add_node(parent_group, crate::model::TreeNode::Host(h));
                             }
                             EditorTarget::EditHost(id) => {
                                 if let Some(h) = workspace.find_host_mut(id) {
-                                    h.name = editor.name.trim().to_string();
+                                    h.name = effective_name;
                                     h.hostname = editor.hostname.trim().to_string();
                                     h.notes = editor.notes.clone();
                                     h.overrides = settings;
                                 }
                             }
                             EditorTarget::NewGroup { parent_group } => {
-                                let mut g = GroupNode::new(editor.name.trim());
+                                let mut g = GroupNode::new(effective_name);
                                 g.notes = editor.notes.clone();
                                 g.settings = settings;
                                 workspace.add_node(parent_group, crate::model::TreeNode::Group(g));
                             }
                             EditorTarget::EditGroup(id) => {
                                 if let Some(g) = workspace.find_group_mut(id) {
-                                    g.name = editor.name.trim().to_string();
+                                    g.name = effective_name;
                                     g.notes = editor.notes.clone();
                                     g.settings = settings;
                                 }
@@ -774,6 +795,17 @@ pub fn show_node_editor(
                     }
                     if ui.button("Cancel").clicked() {
                         close = true;
+                    }
+                    if !can_save {
+                        ui.label(
+                            RichText::new(if is_group {
+                                "Enter a group name"
+                            } else {
+                                "Enter a Host / IP to save"
+                            })
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                        );
                     }
                 });
             });
@@ -812,7 +844,9 @@ pub fn show_session_prompts(
                 theme::STATUS_AMBER
             };
 
+            paint_modal_scrim(ctx, "hostkey_scrim");
             egui::Window::new(header)
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -894,7 +928,9 @@ pub fn show_session_prompts(
             }
             let mut result: Option<Option<(String, bool)>> = None;
 
+            paint_modal_scrim(ctx, "pw_scrim");
             egui::Window::new(&prompt.title)
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -954,4 +990,17 @@ pub fn show_session_prompts(
     }
 
     false
+}
+
+fn paint_modal_scrim(ctx: &egui::Context, id: &'static str) {
+    let screen = ctx.viewport_rect();
+    egui::Area::new(egui::Id::unique(id))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (_rect, _resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(screen, 0.0, Color32::from_black_alpha(135));
+        });
 }
