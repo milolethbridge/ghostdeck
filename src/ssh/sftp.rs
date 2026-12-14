@@ -1,6 +1,7 @@
 //! Built-in SFTP panel state and async operations over an active `russh` session.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use russh_sftp::client::SftpSession;
@@ -25,7 +26,7 @@ pub struct SftpPanelState {
     pub connected: bool,
     pub loading: bool,
     pub current_dir: String,
-    pub entries: Vec<RemoteFileEntry>,
+    pub entries: Arc<Vec<RemoteFileEntry>>,
     pub status_message: Option<String>,
     pub error_message: Option<String>,
 }
@@ -37,7 +38,7 @@ impl Default for SftpPanelState {
             connected: false,
             loading: false,
             current_dir: ".".to_string(),
-            entries: Vec::new(),
+            entries: Arc::new(Vec::new()),
             status_message: None,
             error_message: None,
         }

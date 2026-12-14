@@ -8,14 +8,17 @@ use egui::{Color32, Key, Margin, RichText, ScrollArea, Sense, Stroke, Vec2};
 use uuid::Uuid;
 
 use crate::model::ssh_config::{import_into_workspace, read_default_ssh_config};
-use crate::model::{EffectiveHostSettings, GroupNode, HostNode, TreeNode, Workspace};
-use crate::ssh::{SessionHandle, SessionStatus, SshManager};
+use crate::model::{
+    EffectiveHostSettings, GroupNode, HostNode, MoveTarget, TreeNode, Workspace,
+};
+use crate::ssh::{LOCAL_HOST_ID, SessionHandle, SessionStatus, SshManager, local_computer_name};
 use crate::ui::drawers::{DrawerUiState, show_sftp_drawer, show_tunnels_drawer};
 use crate::ui::modals::{
     AuthPromptUiState, CommandPaletteState, NodeEditorState, PaletteAction, show_command_palette,
     show_exit_confirm_modal, show_node_editor, show_session_prompts,
 };
 use crate::ui::panes::{PaneNode, SplitAxis, WorkspaceTab};
+use crate::ui::terminal_gpu::{self, SharedGlyphAtlas};
 use crate::ui::terminal_view::{TerminalViewState, show_terminal_pane};
 use crate::ui::theme;
 
@@ -27,25 +30,56 @@ enum RightDrawer {
 }
 
 enum SidebarAction {
+    ConnectLocal { admin: bool },
+    SplitConnectLocal { admin: bool, axis: SplitAxis },
     ConnectHost(Uuid),
     SplitConnectHost(Uuid, SplitAxis),
     ConnectGroup(Uuid),
+    FocusSession(Uuid),
+    CloseSession(Uuid),
+    SplitSession(Uuid, SplitAxis),
+    ReconnectSession(Uuid),
     EditHost(Uuid),
     EditGroup(Uuid),
     NewHostIn(Option<Uuid>),
     NewGroupIn(Option<Uuid>),
     DeleteNode(Uuid),
+    ResetAlphabetical,
+}
+
+struct TreeDragState {
+    dragging_id: Option<Uuid>,
+    started_drag: Option<Uuid>,
+    drop_target: Option<MoveTarget>,
+    allow_drag: bool,
+}
+
+struct SidebarSessionInfo {
+    session_id: Uuid,
+    host_id: Uuid,
+    is_admin: bool,
+    display_name: String,
+    target_summary: String,
+    remote_title: String,
+    status: SessionStatus,
+    is_active_tab: bool,
+    is_focused: bool,
+    in_split: bool,
 }
 
 pub struct GhostDeckApp {
     workspace: Workspace,
+    local_pc_name: String,
     ssh: SshManager,
+    gpu_render_state: Option<eframe::egui_wgpu::RenderState>,
+    glyph_atlas: SharedGlyphAtlas,
     sessions: HashMap<Uuid, Arc<SessionHandle>>,
     term_views: HashMap<Uuid, TerminalViewState>,
     tabs: Vec<WorkspaceTab>,
     active_tab: Option<Uuid>,
     sidebar_open: bool,
     sidebar_filter: String,
+    dragging_node: Option<Uuid>,
     right_drawer: RightDrawer,
     drawer_state: DrawerUiState,
     palette: CommandPaletteState,
@@ -60,17 +94,25 @@ impl GhostDeckApp {
     pub fn new(cc: &eframe::CreationContext<'_>, workspace: Workspace) -> Self {
         configure_win32_window(cc);
         theme::apply_theme(&cc.egui_ctx);
+        let gpu_render_state = cc.wgpu_render_state.clone();
+        if let Some(ref rs) = gpu_render_state {
+            terminal_gpu::init_gpu_renderer(rs);
+        }
         let ssh = SshManager::new().expect("failed to initialize Tokio SSH runtime");
 
         Self {
             workspace,
+            local_pc_name: local_computer_name(),
             ssh,
+            gpu_render_state,
+            glyph_atlas: SharedGlyphAtlas::default(),
             sessions: HashMap::new(),
             term_views: HashMap::new(),
             tabs: Vec::new(),
             active_tab: None,
             sidebar_open: true,
             sidebar_filter: String::new(),
+            dragging_node: None,
             right_drawer: RightDrawer::None,
             drawer_state: DrawerUiState::default(),
             palette: CommandPaletteState::default(),
@@ -127,12 +169,44 @@ impl GhostDeckApp {
         self.toast = Some((msg.into(), now + 4.0));
     }
 
+    fn attach_session(&mut self, session: Arc<SessionHandle>, split: Option<SplitAxis>) {
+        let sid = session.id;
+        self.sessions.insert(sid, session);
+        self.term_views.insert(sid, TerminalViewState::default());
+
+        if let (Some(axis), Some(tab_id)) = (split, self.active_tab) {
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                let target = tab.focused_session;
+                if tab.root.split_leaf(target, axis, sid) {
+                    tab.focused_session = sid;
+                    return;
+                }
+            }
+        }
+
+        let tab = WorkspaceTab::new(sid);
+        let tid = tab.id;
+        self.tabs.push(tab);
+        self.active_tab = Some(tid);
+    }
+
+    fn connect_local(&mut self, ctx: &egui::Context, admin: bool, split: Option<SplitAxis>) {
+        match self.ssh.connect_local(120, 36, admin, Some(ctx.clone())) {
+            Ok(session) => self.attach_session(session, split),
+            Err(e) => self.set_toast(ctx, format!("Failed starting local terminal: {e:#}")),
+        }
+    }
+
     fn connect_host(
         &mut self,
         ctx: &egui::Context,
         host_id: Uuid,
         split: Option<SplitAxis>,
     ) {
+        if host_id == LOCAL_HOST_ID {
+            self.connect_local(ctx, false, split);
+            return;
+        }
         let Some(settings) = self.workspace.resolve_host(host_id) else {
             self.set_toast(ctx, "Host not found in workspace");
             return;
@@ -150,26 +224,7 @@ impl GhostDeckApp {
             .ssh
             .connect(settings, self.workspace.clone(), 120, 36, Some(ctx.clone()))
         {
-            Ok(session) => {
-                let sid = session.id;
-                self.sessions.insert(sid, session);
-                self.term_views.insert(sid, TerminalViewState::default());
-
-                if let (Some(axis), Some(tab_id)) = (split, self.active_tab) {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                        let target = tab.focused_session;
-                        if tab.root.split_leaf(target, axis, sid) {
-                            tab.focused_session = sid;
-                            return;
-                        }
-                    }
-                }
-
-                let tab = WorkspaceTab::new(sid);
-                let tid = tab.id;
-                self.tabs.push(tab);
-                self.active_tab = Some(tid);
-            }
+            Ok(session) => self.attach_session(session, split),
             Err(e) => {
                 self.set_toast(ctx, format!("Failed starting session: {e:#}"));
             }
@@ -181,6 +236,9 @@ impl GhostDeckApp {
             sess.disconnect();
         }
         self.term_views.remove(&session_id);
+        if let Some(ref rs) = self.gpu_render_state {
+            terminal_gpu::remove_gpu_pane(rs, session_id);
+        }
 
         let mut empty_tabs = Vec::new();
         for tab in &mut self.tabs {
@@ -209,20 +267,10 @@ impl GhostDeckApp {
         }
     }
 
-    fn close_tab(&mut self, tab_id: Uuid) {
-        if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
-            let tab = self.tabs.remove(pos);
-            let mut ids = Vec::new();
-            tab.root.collect_sessions(&mut ids);
-            for sid in ids {
-                if let Some(sess) = self.sessions.remove(&sid) {
-                    sess.disconnect();
-                }
-                self.term_views.remove(&sid);
-            }
-            if self.active_tab == Some(tab_id) {
-                self.active_tab = self.tabs.last().map(|t| t.id);
-            }
+    fn select_session(&mut self, session_id: Uuid) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.root.contains(session_id)) {
+            tab.focused_session = session_id;
+            self.active_tab = Some(tab.id);
         }
     }
 
@@ -237,6 +285,9 @@ impl GhostDeckApp {
             Ok(entries) => {
                 let total = entries.len();
                 let added = import_into_workspace(&mut self.workspace, entries);
+                if !self.workspace.custom_order {
+                    self.workspace.sort_alphabetical();
+                }
                 let _ = self.workspace.save();
                 self.set_toast(
                     ctx,
@@ -266,12 +317,20 @@ impl GhostDeckApp {
         }
         if ctrl && shift && ctx.input(|i| i.key_pressed(Key::D)) {
             if let Some(sess) = self.focused_session() {
-                self.connect_host(ctx, sess.host_id, Some(SplitAxis::Horizontal));
+                if sess.is_local {
+                    self.connect_local(ctx, sess.is_admin, Some(SplitAxis::Horizontal));
+                } else {
+                    self.connect_host(ctx, sess.host_id, Some(SplitAxis::Horizontal));
+                }
             }
         }
         if ctrl && shift && ctx.input(|i| i.key_pressed(Key::E)) {
             if let Some(sess) = self.focused_session() {
-                self.connect_host(ctx, sess.host_id, Some(SplitAxis::Vertical));
+                if sess.is_local {
+                    self.connect_local(ctx, sess.is_admin, Some(SplitAxis::Vertical));
+                } else {
+                    self.connect_host(ctx, sess.host_id, Some(SplitAxis::Vertical));
+                }
             }
         }
         if ctrl && ctx.input(|i| i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)) {
@@ -291,9 +350,24 @@ impl GhostDeckApp {
     fn render_top_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let bar_h = 36.0;
 
-        egui::Panel::top("top_tab_bar")
-            .exact_size(40.0)
+        let active_summary = self.focused_session().map(|s| {
+            let st = s.state.lock().unwrap();
+            (
+                s.display_name.clone(),
+                st.remote_title.clone(),
+                status_color(&st.status),
+                s.is_local,
+                s.is_admin,
+            )
+        });
+        let has_ssh_session = active_summary
+            .as_ref()
+            .is_some_and(|(_, _, _, is_local, _)| !*is_local);
+
+        egui::Panel::top("top_title_bar")
+            .exact_size(bar_h)
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG_SIDEBAR)
@@ -306,12 +380,9 @@ impl GhostDeckApp {
                     }),
             )
             .show(ui, |ui| {
-                let bar_rect = ui.max_rect();
-
-                // Reserve right-side native window controls (Min / Max / Close = 3 * 46px = 138px)
+                // Reserve right-side utility pills + native window controls (3 * 46px = 138px)
                 let win_ctrl_w = 138.0;
-                let has_session = self.focused_session().is_some();
-                let utils_w = if has_session { 210.0 } else { 80.0 };
+                let utils_w = if has_ssh_session { 210.0 } else { 80.0 };
                 let right_reserved = win_ctrl_w + utils_w + 12.0;
 
                 ui.horizontal_centered(|ui| {
@@ -345,179 +416,45 @@ impl GhostDeckApp {
                             .color(theme::STATUS_CYAN),
                     );
                     ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("GhostDeck")
+                            .size(13.5)
+                            .color(theme::TEXT_SECONDARY),
+                    );
 
-                    // Chrome-style integrated tabs right inside the titlebar
-                    let mut tab_to_select = None;
-                    let mut tab_to_close = None;
-                    let tabs_max_w = (bar_rect.width() - right_reserved - 90.0).max(80.0);
-
-                    if !self.tabs.is_empty() {
-                        ScrollArea::horizontal()
-                            .id_salt("tabs_scroll")
-                            .max_width(tabs_max_w)
-                            .show(ui, |ui| {
-                                ui.horizontal_centered(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 3.0;
-                                    for tab in &self.tabs {
-                                        let is_active = self.active_tab == Some(tab.id);
-                                        let (label, dot_color) = if let Some(s) =
-                                            self.sessions.get(&tab.focused_session)
-                                        {
-                                            let st = s.state.lock().unwrap();
-                                            let title = if !st.remote_title.is_empty() {
-                                                format!("{} - {}", s.display_name, st.remote_title)
-                                            } else {
-                                                s.display_name.clone()
-                                            };
-                                            (title, status_color(&st.status))
-                                        } else {
-                                            ("Session".to_string(), theme::TEXT_MUTED)
-                                        };
-
-                                        let tab_h = 30.0;
-                                        let short_label = truncate_str(&label, 28);
-                                        let tab_w = (short_label.chars().count() as f32 * 7.5 + 56.0)
-                                            .clamp(124.0, 260.0);
-                                        let (tab_rect, tab_resp) = ui.allocate_exact_size(
-                                            Vec2::new(tab_w, tab_h),
-                                            Sense::click(),
-                                        );
-                                        let tab_hovered = tab_resp.hovered();
-
-                                        let close_size = 18.0;
-                                        let close_rect = egui::Rect::from_center_size(
-                                            egui::Pos2::new(
-                                                tab_rect.right() - 14.0,
-                                                tab_rect.center().y,
-                                            ),
-                                            Vec2::splat(close_size),
-                                        );
-                                        let close_resp = ui
-                                            .interact(
-                                                close_rect,
-                                                ui.make_persistent_id(("tab_close", tab.id)),
-                                                Sense::click(),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-
-                                        let fill = if is_active {
-                                            theme::BG_CANVAS
-                                        } else if tab_hovered || close_resp.hovered() {
-                                            theme::BG_HOVER
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        };
-                                        let stroke = if is_active {
-                                            Stroke::new(1.0, theme::BORDER_STRONG)
-                                        } else if tab_hovered || close_resp.hovered() {
-                                            Stroke::new(1.0, theme::BORDER_SUBTLE)
-                                        } else {
-                                            Stroke::NONE
-                                        };
-
-                                        let painter = ui.painter();
-                                        painter.rect(
-                                            tab_rect,
-                                            egui::CornerRadius::same(6),
-                                            fill,
-                                            stroke,
-                                            egui::StrokeKind::Inside,
-                                        );
-                                        if is_active {
-                                            painter.rect_filled(
-                                                egui::Rect::from_min_size(
-                                                    egui::Pos2::new(
-                                                        tab_rect.left() + 8.0,
-                                                        tab_rect.top(),
-                                                    ),
-                                                    Vec2::new(tab_rect.width() - 16.0, 2.0),
-                                                ),
-                                                1.0,
-                                                theme::ACCENT,
-                                            );
-                                        }
-
-                                        // Status dot
-                                        painter.circle_filled(
-                                            egui::Pos2::new(
-                                                tab_rect.left() + 12.0,
-                                                tab_rect.center().y,
-                                            ),
-                                            3.5,
-                                            dot_color,
-                                        );
-
-                                        // Tab title (clipped so long labels never crowd the close button)
-                                        let title_color = if is_active || tab_hovered {
-                                            theme::TEXT_PRIMARY
-                                        } else {
-                                            theme::TEXT_SECONDARY
-                                        };
-                                        let title_clip = egui::Rect::from_min_max(
-                                            egui::Pos2::new(tab_rect.left() + 20.0, tab_rect.top()),
-                                            egui::Pos2::new(close_rect.left() - 4.0, tab_rect.bottom()),
-                                        );
-                                        painter.with_clip_rect(title_clip).text(
-                                            egui::Pos2::new(
-                                                tab_rect.left() + 22.0,
-                                                tab_rect.center().y,
-                                            ),
-                                            egui::Align2::LEFT_CENTER,
-                                            &short_label,
-                                            egui::FontId::proportional(13.0),
-                                            title_color,
-                                        );
-
-                                        // Close `×` button with subtle hover pill
-                                        if close_resp.hovered() {
-                                            painter.rect_filled(
-                                                close_rect,
-                                                4.0,
-                                                theme::BORDER_STRONG,
-                                            );
-                                        }
-                                        painter.text(
-                                            close_rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            "×",
-                                            egui::FontId::proportional(13.0),
-                                            if close_resp.hovered() {
-                                                theme::TEXT_PRIMARY
-                                            } else {
-                                                theme::TEXT_MUTED
-                                            },
-                                        );
-
-                                        if close_resp.clicked() {
-                                            tab_to_close = Some(tab.id);
-                                        } else if tab_resp.clicked() {
-                                            tab_to_select = Some(tab.id);
-                                        }
-                                        if tab_hovered && !close_resp.hovered() {
-                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                        }
-                                    }
-                                });
-                            });
-                    } else {
+                    // Subtle active session breadcrumb (helpful when sidebar is collapsed)
+                    if let Some((name, remote_title, dot_col, _is_local, is_admin)) = active_summary {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("/").size(13.0).color(theme::BORDER_STRONG));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("●").size(8.5).color(dot_col));
                         ui.label(
-                            RichText::new("GhostDeck")
-                                .size(14.0)
-                                .color(theme::TEXT_SECONDARY),
+                            RichText::new(truncate_str(&name, 28))
+                                .size(13.0)
+                                .color(theme::TEXT_PRIMARY),
                         );
-                    }
-
-                    if let Some(tid) = tab_to_select {
-                        self.active_tab = Some(tid);
-                    }
-                    if let Some(tid) = tab_to_close {
-                        self.close_tab(tid);
+                        if is_admin {
+                            ui.label(
+                                RichText::new("ADMIN")
+                                    .monospace()
+                                    .strong()
+                                    .size(10.5)
+                                    .color(theme::STATUS_AMBER),
+                            );
+                        }
+                        if !remote_title.is_empty() {
+                            ui.label(
+                                RichText::new(format!("— {}", truncate_str(&remote_title, 44)))
+                                    .size(12.5)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        }
                     }
 
                     // Draggable empty titlebar spacer (fills everything up to the right controls)
                     let drag_w = (ui.available_width() - right_reserved).max(24.0);
                     let (_drag_rect, drag_resp) = ui.allocate_exact_size(
-                        Vec2::new(drag_w, 40.0),
+                        Vec2::new(drag_w, bar_h),
                         Sense::click_and_drag(),
                     );
                     if drag_resp.double_clicked() {
@@ -565,7 +502,7 @@ impl GhostDeckApp {
                             ctx.request_repaint();
                         }
 
-                        if has_session {
+                        if has_ssh_session {
                             ui.add_space(4.0);
                             let tunnels_active = self.right_drawer == RightDrawer::Tunnels;
                             if subtle_pill_button(
@@ -614,12 +551,54 @@ impl GhostDeckApp {
         let ctx = ui.ctx().clone();
 
         let mut action: Option<SidebarAction> = None;
-        let connected_hosts: Vec<Uuid> = self
-            .sessions
-            .values()
-            .filter(|s| s.state.lock().unwrap().status.is_connected())
-            .map(|s| s.host_id)
+
+        // Collect open sessions in deterministic tab/split order so rows never jump around
+        let mut ordered_sessions: Vec<SidebarSessionInfo> = Vec::new();
+        for tab in &self.tabs {
+            let mut ids = Vec::new();
+            tab.root.collect_sessions(&mut ids);
+            let in_split = ids.len() > 1;
+            let is_active_tab = self.active_tab == Some(tab.id);
+            for sid in ids {
+                if let Some(s) = self.sessions.get(&sid) {
+                    let st = s.state.lock().unwrap();
+                    ordered_sessions.push(SidebarSessionInfo {
+                        session_id: sid,
+                        host_id: s.host_id,
+                        is_admin: s.is_admin,
+                        display_name: s.display_name.clone(),
+                        target_summary: s.target_summary.clone(),
+                        remote_title: st.remote_title.clone(),
+                        status: st.status.clone(),
+                        is_active_tab,
+                        is_focused: is_active_tab && tab.focused_session == sid,
+                        in_split,
+                    });
+                }
+            }
+        }
+
+        let local_sessions: Vec<&SidebarSessionInfo> = ordered_sessions
+            .iter()
+            .filter(|s| s.host_id == LOCAL_HOST_ID)
             .collect();
+        let adhoc_sessions: Vec<&SidebarSessionInfo> = ordered_sessions
+            .iter()
+            .filter(|s| s.host_id != LOCAL_HOST_ID && !self.workspace.contains_host(s.host_id))
+            .collect();
+
+        let filter = if self.sidebar_filter.is_empty() {
+            String::new()
+        } else {
+            self.sidebar_filter.trim().to_lowercase()
+        };
+        let mut drag = TreeDragState {
+            dragging_id: self.dragging_node,
+            started_drag: None,
+            drop_target: None,
+            allow_drag: filter.is_empty(),
+        };
+        let is_custom_order = self.workspace.custom_order;
 
         egui::Panel::left("connection_tree_sidebar")
             .resizable(true)
@@ -673,13 +652,97 @@ impl GhostDeckApp {
                 ui.separator();
                 ui.add_space(4.0);
 
-                // Connection tree
-                let filter = self.sidebar_filter.trim().to_lowercase();
+                // Local machine (separated above remote hosts) + Remote connection tree
                 ScrollArea::vertical().id_salt("tree_scroll").show(ui, |ui| {
-                    if self.workspace.nodes.is_empty() {
-                        ui.add_space(16.0);
+                    // 1. This PC section (separate from remote hosts, labeled by computer name)
+                    let show_local_section = filter.is_empty()
+                        || self.local_pc_name.to_lowercase().contains(&filter)
+                        || local_sessions
+                            .iter()
+                            .any(|s| s.remote_title.to_lowercase().contains(&filter));
+
+                    if show_local_section {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("THIS PC")
+                                    .size(10.5)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        });
+                        ui.add_space(2.0);
+                        render_local_pc_row(ui, &self.local_pc_name, &local_sessions, &mut action);
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                    }
+
+                    // 2. Ad-hoc Quick Connect sessions (if any)
+                    let matching_adhoc: Vec<&SidebarSessionInfo> = adhoc_sessions
+                        .iter()
+                        .copied()
+                        .filter(|s| {
+                            filter.is_empty()
+                                || s.display_name.to_lowercase().contains(&filter)
+                                || s.target_summary.to_lowercase().contains(&filter)
+                                || s.remote_title.to_lowercase().contains(&filter)
+                        })
+                        .collect();
+                    if !matching_adhoc.is_empty() {
                         ui.label(
-                            RichText::new("No saved connections yet.")
+                            RichText::new("QUICK SESSIONS")
+                                .size(10.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add_space(2.0);
+                        for sess in matching_adhoc {
+                            let label = if !sess.remote_title.is_empty() {
+                                format!("{} · {}", sess.display_name, sess.remote_title)
+                            } else {
+                                sess.display_name.clone()
+                            };
+                            render_session_child_row(ui, sess, &label, 0.0, false, &mut action);
+                        }
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                    }
+
+                    // 3. Remote hosts header (alphabetical by default; drag rows to customize)
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("REMOTE HOSTS")
+                                .size(10.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        if is_custom_order {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let reset_resp = ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("A-Z")
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(theme::TEXT_MUTED),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_text("Reset remote hosts to alphabetical order")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if reset_resp.clicked() {
+                                        action = Some(SidebarAction::ResetAlphabetical);
+                                    }
+                                },
+                            );
+                        }
+                    });
+                    ui.add_space(2.0);
+
+                    if self.workspace.nodes.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("No saved remote hosts yet.")
                                 .size(12.0)
                                 .color(theme::TEXT_MUTED),
                         );
@@ -690,14 +753,67 @@ impl GhostDeckApp {
                         );
                     } else {
                         for node in &mut self.workspace.nodes {
-                            render_tree_node(ui, node, &filter, &connected_hosts, 0, &mut action);
+                            render_tree_node(
+                                ui,
+                                node,
+                                &filter,
+                                &ordered_sessions,
+                                0,
+                                &mut drag,
+                                &mut action,
+                            );
                         }
                     }
                 });
             });
 
+        // Handle drag-and-drop lifecycle for custom remote-host reordering
+        if let Some(started) = drag.started_drag {
+            self.dragging_node = Some(started);
+        }
+        if let Some(drag_id) = self.dragging_node {
+            if ctx.input(|i| i.pointer.primary_down()) {
+                if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
+                    if let Some(name) = self.workspace.node_name(drag_id) {
+                        let painter = ctx.layer_painter(egui::LayerId::new(
+                            egui::Order::Tooltip,
+                            egui::Id::unique("sidebar_drag_ghost"),
+                        ));
+                        let galley = painter.layout_no_wrap(
+                            name,
+                            egui::FontId::proportional(12.5),
+                            theme::TEXT_PRIMARY,
+                        );
+                        let pill_rect = egui::Rect::from_min_size(
+                            pos + Vec2::new(14.0, -12.0),
+                            galley.size() + Vec2::new(16.0, 8.0),
+                        );
+                        painter.rect(
+                            pill_rect,
+                            egui::CornerRadius::same(5),
+                            theme::BG_ELEVATED,
+                            Stroke::new(1.0, theme::ACCENT),
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.galley(pill_rect.min + Vec2::new(8.0, 4.0), galley, theme::TEXT_PRIMARY);
+                    }
+                }
+            } else {
+                if let Some(target) = drag.drop_target {
+                    if self.workspace.move_node(drag_id, target) {
+                        let _ = self.workspace.save();
+                    }
+                }
+                self.dragging_node = None;
+            }
+        }
+
         if let Some(act) = action {
             match act {
+                SidebarAction::ConnectLocal { admin } => self.connect_local(&ctx, admin, None),
+                SidebarAction::SplitConnectLocal { admin, axis } => {
+                    self.connect_local(&ctx, admin, Some(axis));
+                }
                 SidebarAction::ConnectHost(id) => self.connect_host(&ctx, id, None),
                 SidebarAction::SplitConnectHost(id, axis) => self.connect_host(&ctx, id, Some(axis)),
                 SidebarAction::ConnectGroup(gid) => {
@@ -707,6 +823,37 @@ impl GhostDeckApp {
                     }
                     for hid in ids {
                         self.connect_host(&ctx, hid, None);
+                    }
+                }
+                SidebarAction::FocusSession(sid) => self.select_session(sid),
+                SidebarAction::CloseSession(sid) => {
+                    self.close_session(sid);
+                    if self.focused_session().is_none() {
+                        self.right_drawer = RightDrawer::None;
+                    }
+                }
+                SidebarAction::SplitSession(sid, axis) => {
+                    self.select_session(sid);
+                    if let Some(sess) = self.sessions.get(&sid) {
+                        if sess.is_local {
+                            self.connect_local(&ctx, sess.is_admin, Some(axis));
+                        } else {
+                            let host_id = sess.host_id;
+                            self.connect_host(&ctx, host_id, Some(axis));
+                        }
+                    }
+                }
+                SidebarAction::ReconnectSession(sid) => {
+                    if let Some(sess) = self.sessions.get(&sid) {
+                        let is_local = sess.is_local;
+                        let is_admin = sess.is_admin;
+                        let host_id = sess.host_id;
+                        self.close_session(sid);
+                        if is_local {
+                            self.connect_local(&ctx, is_admin, None);
+                        } else {
+                            self.connect_host(&ctx, host_id, None);
+                        }
                     }
                 }
                 SidebarAction::EditHost(id) => {
@@ -729,6 +876,11 @@ impl GhostDeckApp {
                     self.workspace.remove_node(id);
                     let _ = self.workspace.save();
                 }
+                SidebarAction::ResetAlphabetical => {
+                    self.workspace.custom_order = false;
+                    self.workspace.sort_alphabetical();
+                    let _ = self.workspace.save();
+                }
             }
         }
     }
@@ -740,6 +892,9 @@ impl GhostDeckApp {
         let Some(session) = self.focused_session() else {
             return;
         };
+        if session.is_local {
+            return;
+        }
 
         egui::Panel::right("session_right_drawer")
             .resizable(true)
@@ -776,6 +931,7 @@ impl GhostDeckApp {
                             &mut tab.focused_session,
                             &self.sessions,
                             &mut self.term_views,
+                            &self.glyph_atlas,
                             font_size,
                             modal_open,
                             &mut pending_close,
@@ -899,15 +1055,25 @@ impl GhostDeckApp {
         }
         if let Some((sid, axis)) = pending_split {
             if let Some(sess) = self.sessions.get(&sid) {
-                let host_id = sess.host_id;
-                self.connect_host(&ctx, host_id, Some(axis));
+                if sess.is_local {
+                    self.connect_local(&ctx, sess.is_admin, Some(axis));
+                } else {
+                    let host_id = sess.host_id;
+                    self.connect_host(&ctx, host_id, Some(axis));
+                }
             }
         }
         if let Some(sid) = pending_reconnect {
             if let Some(sess) = self.sessions.get(&sid) {
+                let is_local = sess.is_local;
+                let is_admin = sess.is_admin;
                 let host_id = sess.host_id;
                 self.close_session(sid);
-                self.connect_host(&ctx, host_id, None);
+                if is_local {
+                    self.connect_local(&ctx, is_admin, None);
+                } else {
+                    self.connect_host(&ctx, host_id, None);
+                }
             }
         }
     }
@@ -976,9 +1142,12 @@ impl eframe::App for GhostDeckApp {
         // Render active modals in Foreground order above all panels
         let _prompt_open = show_session_prompts(&ctx, &all_sessions, &mut self.auth_ui);
 
-        let palette_action = show_command_palette(&ctx, &mut self.palette, &self.workspace);
+        let palette_action =
+            show_command_palette(&ctx, &mut self.palette, &self.workspace, &self.local_pc_name);
         if let Some(act) = palette_action {
             match act {
+                PaletteAction::ConnectLocal => self.connect_local(&ctx, false, None),
+                PaletteAction::ConnectLocalAdmin => self.connect_local(&ctx, true, None),
                 PaletteAction::ConnectHost(id) => self.connect_host(&ctx, id, None),
                 PaletteAction::QuickConnect(target) => {
                     let settings = crate::model::config::parse_adhoc_target(&target);
@@ -1046,6 +1215,7 @@ fn render_pane_node(
     focused: &mut Uuid,
     sessions: &HashMap<Uuid, Arc<SessionHandle>>,
     term_views: &mut HashMap<Uuid, TerminalViewState>,
+    glyph_atlas: &SharedGlyphAtlas,
     font_size: f32,
     modal_open: bool,
     pending_close: &mut Option<Uuid>,
@@ -1104,6 +1274,22 @@ fn render_pane_node(
                                             .size(12.0)
                                             .color(theme::TEXT_MUTED),
                                     );
+                                    if session.is_admin {
+                                        egui::Frame::new()
+                                            .fill(Color32::from_rgb(0x2B, 0x22, 0x10))
+                                            .stroke(Stroke::new(1.0, theme::STATUS_AMBER))
+                                            .corner_radius(4)
+                                            .inner_margin(Margin::symmetric(5, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new("ADMIN")
+                                                        .monospace()
+                                                        .strong()
+                                                        .size(10.0)
+                                                        .color(theme::STATUS_AMBER),
+                                                );
+                                            });
+                                    }
                                     if fwd_count > 0 {
                                         ui.label(
                                             RichText::new(format!("[{fwd_count} fwd]"))
@@ -1155,6 +1341,7 @@ fn render_pane_node(
                             ui,
                             session,
                             view_state,
+                            glyph_atlas,
                             font_size,
                             is_focused,
                             modal_open,
@@ -1198,6 +1385,7 @@ fn render_pane_node(
                         focused,
                         sessions,
                         term_views,
+                        glyph_atlas,
                         font_size,
                         modal_open,
                         pending_close,
@@ -1227,6 +1415,7 @@ fn render_pane_node(
                         focused,
                         sessions,
                         term_views,
+                        glyph_atlas,
                         font_size,
                         modal_open,
                         pending_close,
@@ -1256,6 +1445,7 @@ fn render_pane_node(
                         focused,
                         sessions,
                         term_views,
+                        glyph_atlas,
                         font_size,
                         modal_open,
                         pending_close,
@@ -1285,6 +1475,7 @@ fn render_pane_node(
                         focused,
                         sessions,
                         term_views,
+                        glyph_atlas,
                         font_size,
                         modal_open,
                         pending_close,
@@ -1297,37 +1488,249 @@ fn render_pane_node(
     }
 }
 
-fn node_matches_filter(node: &TreeNode, filter: &str) -> bool {
+fn node_matches_filter(
+    node: &TreeNode,
+    filter: &str,
+    sessions: &[SidebarSessionInfo],
+) -> bool {
     if filter.is_empty() {
         return true;
     }
     match node {
         TreeNode::Host(h) => {
-            h.name.to_lowercase().contains(filter) || h.hostname.to_lowercase().contains(filter)
+            h.name.to_lowercase().contains(filter)
+                || h.hostname.to_lowercase().contains(filter)
+                || sessions
+                    .iter()
+                    .any(|s| s.host_id == h.id && s.remote_title.to_lowercase().contains(filter))
         }
         TreeNode::Group(g) => {
             g.name.to_lowercase().contains(filter)
-                || g.children.iter().any(|c| node_matches_filter(c, filter))
+                || g.children
+                    .iter()
+                    .any(|c| node_matches_filter(c, filter, sessions))
         }
     }
+}
+
+fn render_local_pc_row(
+    ui: &mut egui::Ui,
+    pc_name: &str,
+    sessions: &[&SidebarSessionInfo],
+    action: &mut Option<SidebarAction>,
+) {
+    let is_live = sessions.iter().any(|s| s.status.is_connected());
+    let has_sessions = !sessions.is_empty();
+    let dot_col = if is_live {
+        theme::STATUS_GREEN
+    } else {
+        theme::STATUS_CYAN
+    };
+
+    let row_h = 28.0;
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), row_h),
+        Sense::click(),
+    );
+
+    let add_rect = egui::Rect::from_center_size(
+        egui::Pos2::new(rect.right() - 12.0, rect.center().y),
+        Vec2::splat(18.0),
+    );
+    let add_resp = ui
+        .interact(
+            add_rect,
+            ui.make_persistent_id("sidebar_local_pc_new"),
+            Sense::click(),
+        )
+        .on_hover_text(format!("New terminal on {pc_name}"))
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let admin_rect = egui::Rect::from_center_size(
+        egui::Pos2::new(rect.right() - 32.0, rect.center().y),
+        Vec2::splat(18.0),
+    );
+    let admin_resp = ui
+        .interact(
+            admin_rect,
+            ui.make_persistent_id("sidebar_local_pc_admin"),
+            Sense::click(),
+        )
+        .on_hover_text(format!("New Administrator terminal on {pc_name} (UAC)"))
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let row_hovered = resp.hovered() || add_resp.hovered() || admin_resp.hovered();
+    let resp = resp
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!("Open PowerShell on {pc_name} (double-click)"));
+
+    if row_hovered {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(5), theme::BG_HOVER);
+    }
+
+    let painter = ui.painter();
+    painter.circle_filled(
+        egui::Pos2::new(rect.left() + 14.0, rect.center().y),
+        3.5,
+        dot_col,
+    );
+
+    let name_clip = egui::Rect::from_min_max(
+        egui::Pos2::new(rect.left() + 24.0, rect.top()),
+        egui::Pos2::new(rect.right() - 46.0, rect.bottom()),
+    );
+    painter.with_clip_rect(name_clip).text(
+        egui::Pos2::new(rect.left() + 25.0, rect.center().y.round()),
+        egui::Align2::LEFT_CENTER,
+        pc_name,
+        egui::FontId::proportional(14.0),
+        if has_sessions || row_hovered {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SECONDARY
+        },
+    );
+
+    // Subtle Admin shield + `+` buttons on the right (always visible on hover or when idle)
+    if row_hovered || !has_sessions {
+        if admin_resp.hovered() {
+            painter.rect_filled(admin_rect, 4.0, theme::BORDER_STRONG);
+        }
+        draw_mini_shield(
+            painter,
+            admin_rect.center(),
+            if admin_resp.hovered() {
+                theme::STATUS_AMBER
+            } else {
+                theme::TEXT_MUTED
+            },
+        );
+
+        if add_resp.hovered() {
+            painter.rect_filled(add_rect, 4.0, theme::BORDER_STRONG);
+        }
+        painter.text(
+            add_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "+",
+            egui::FontId::proportional(14.0),
+            if add_resp.hovered() {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_MUTED
+            },
+        );
+    } else {
+        painter.text(
+            egui::Pos2::new(rect.right() - 8.0, rect.center().y.round()),
+            egui::Align2::RIGHT_CENTER,
+            format!("{}", sessions.len()),
+            egui::FontId::monospace(11.5),
+            theme::TEXT_MUTED,
+        );
+    }
+
+    if admin_resp.clicked() {
+        *action = Some(SidebarAction::ConnectLocal { admin: true });
+    } else if add_resp.clicked() || resp.double_clicked() {
+        *action = Some(SidebarAction::ConnectLocal { admin: false });
+    }
+
+    resp.context_menu(|ui| {
+        if ui.button(format!("New Terminal ({pc_name})")).clicked() {
+            *action = Some(SidebarAction::ConnectLocal { admin: false });
+            ui.close();
+        }
+        if ui
+            .button(RichText::new("New Administrator Terminal (UAC)").color(theme::STATUS_AMBER))
+            .clicked()
+        {
+            *action = Some(SidebarAction::ConnectLocal { admin: true });
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Open in Split Right").clicked() {
+            *action = Some(SidebarAction::SplitConnectLocal {
+                admin: false,
+                axis: SplitAxis::Horizontal,
+            });
+            ui.close();
+        }
+        if ui.button("Open in Split Down").clicked() {
+            *action = Some(SidebarAction::SplitConnectLocal {
+                admin: false,
+                axis: SplitAxis::Vertical,
+            });
+            ui.close();
+        }
+        if ui.button("Open Admin in Split Right").clicked() {
+            *action = Some(SidebarAction::SplitConnectLocal {
+                admin: true,
+                axis: SplitAxis::Horizontal,
+            });
+            ui.close();
+        }
+        if ui.button("Open Admin in Split Down").clicked() {
+            *action = Some(SidebarAction::SplitConnectLocal {
+                admin: true,
+                axis: SplitAxis::Vertical,
+            });
+            ui.close();
+        }
+    });
+
+    let multi = sessions.len() > 1;
+    for (idx, sess) in sessions.iter().enumerate() {
+        let base_label = if !sess.remote_title.is_empty() {
+            if multi {
+                format!("#{} · {}", idx + 1, sess.remote_title)
+            } else {
+                sess.remote_title.clone()
+            }
+        } else {
+            format!("Session {}", idx + 1)
+        };
+        let label = if sess.is_admin {
+            format!("Admin · {base_label}")
+        } else {
+            base_label
+        };
+        render_session_child_row(ui, sess, &label, 14.0, true, action);
+    }
+}
+
+fn draw_mini_shield(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let cx = center.x.round();
+    let cy = center.y.round();
+    let pts = vec![
+        egui::Pos2::new(cx, cy - 5.0),
+        egui::Pos2::new(cx + 4.0, cy - 3.5),
+        egui::Pos2::new(cx + 3.5, cy + 1.0),
+        egui::Pos2::new(cx, cy + 5.0),
+        egui::Pos2::new(cx - 3.5, cy + 1.0),
+        egui::Pos2::new(cx - 4.0, cy - 3.5),
+    ];
+    painter.add(egui::Shape::closed_line(pts, Stroke::new(1.15, color)));
 }
 
 fn render_tree_node(
     ui: &mut egui::Ui,
     node: &mut TreeNode,
     filter: &str,
-    connected_hosts: &[Uuid],
+    sessions: &[SidebarSessionInfo],
     depth: usize,
+    drag: &mut TreeDragState,
     action: &mut Option<SidebarAction>,
 ) {
-    if !node_matches_filter(node, filter) {
+    if !node_matches_filter(node, filter, sessions) {
         return;
     }
     let indent = depth as f32 * 14.0;
 
     match node {
-        TreeNode::Group(g) => render_group_row(ui, g, filter, connected_hosts, depth, indent, action),
-        TreeNode::Host(h) => render_host_row(ui, h, connected_hosts, indent, action),
+        TreeNode::Group(g) => render_group_row(ui, g, filter, sessions, depth, indent, drag, action),
+        TreeNode::Host(h) => render_host_row(ui, h, sessions, indent, drag, action),
     }
 }
 
@@ -1335,9 +1738,10 @@ fn render_group_row(
     ui: &mut egui::Ui,
     group: &mut GroupNode,
     filter: &str,
-    connected_hosts: &[Uuid],
+    sessions: &[SidebarSessionInfo],
     depth: usize,
     indent: f32,
+    drag: &mut TreeDragState,
     action: &mut Option<SidebarAction>,
 ) {
     let count = group.host_count();
@@ -1349,14 +1753,56 @@ fn render_group_row(
         .unwrap_or(theme::TEXT_MUTED);
 
     let row_h = 28.0;
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), row_h),
-        Sense::click(),
-    );
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let sense = if drag.allow_drag {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), sense);
+    let resp = resp.on_hover_cursor(if drag.dragging_id.is_some() {
+        egui::CursorIcon::Grabbing
+    } else {
+        egui::CursorIcon::PointingHand
+    });
     let hovered = resp.hovered();
+    let is_being_dragged = drag.dragging_id == Some(group.id);
 
-    if hovered {
+    if drag.allow_drag && resp.drag_started() {
+        drag.started_drag = Some(group.id);
+    }
+
+    // Check drop zone when another node is dragged over this group
+    let mut drop_inside = false;
+    let mut drop_line_y: Option<f32> = None;
+    if let Some(drag_id) = drag.dragging_id {
+        if drag_id != group.id {
+            if let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos()) {
+                if rect.contains(pos) {
+                    let rel_y = (pos.y - rect.top()) / rect.height().max(1.0);
+                    if rel_y < 0.25 {
+                        drag.drop_target = Some(MoveTarget::Before(group.id));
+                        drop_line_y = Some(rect.top());
+                    } else if rel_y > 0.75 {
+                        drag.drop_target = Some(MoveTarget::After(group.id));
+                        drop_line_y = Some(rect.bottom());
+                    } else {
+                        drag.drop_target = Some(MoveTarget::InsideGroup(group.id));
+                        drop_inside = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if drop_inside {
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(5),
+            theme::ACCENT_SOFT,
+            Stroke::new(1.0, theme::ACCENT),
+            egui::StrokeKind::Inside,
+        );
+    } else if hovered && drag.dragging_id.is_none() {
         ui.painter()
             .rect_filled(rect, egui::CornerRadius::same(5), theme::BG_HOVER);
     }
@@ -1372,7 +1818,9 @@ fn render_group_row(
         egui::Align2::LEFT_CENTER,
         format!("{arrow}  {}", group.name),
         egui::FontId::proportional(14.0),
-        if hovered {
+        if is_being_dragged {
+            theme::TEXT_MUTED
+        } else if hovered {
             Color32::WHITE
         } else {
             theme::TEXT_PRIMARY
@@ -1396,6 +1844,16 @@ fn render_group_row(
         3.2,
         tag_color,
     );
+
+    if let Some(y) = drop_line_y {
+        painter.line_segment(
+            [
+                egui::Pos2::new(rect.left() + indent, y),
+                egui::Pos2::new(rect.right(), y),
+            ],
+            Stroke::new(2.0, theme::ACCENT),
+        );
+    }
 
     if resp.clicked() {
         group.expanded = !group.expanded;
@@ -1431,7 +1889,7 @@ fn render_group_row(
 
     if group.expanded || !filter.is_empty() {
         for child in &mut group.children {
-            render_tree_node(ui, child, filter, connected_hosts, depth + 1, action);
+            render_tree_node(ui, child, filter, sessions, depth + 1, drag, action);
         }
     }
 }
@@ -1439,13 +1897,20 @@ fn render_group_row(
 fn render_host_row(
     ui: &mut egui::Ui,
     host: &HostNode,
-    connected_hosts: &[Uuid],
+    sessions: &[SidebarSessionInfo],
     indent: f32,
+    drag: &mut TreeDragState,
     action: &mut Option<SidebarAction>,
 ) {
-    let is_live = connected_hosts.contains(&host.id);
+    let host_sessions: Vec<&SidebarSessionInfo> =
+        sessions.iter().filter(|s| s.host_id == host.id).collect();
+    let is_live = host_sessions.iter().any(|s| s.status.is_connected());
+    let has_sessions = !host_sessions.is_empty();
+
     let dot_col = if is_live {
         theme::STATUS_GREEN
+    } else if has_sessions {
+        status_color(&host_sessions[0].status)
     } else {
         host.overrides
             .color_tag
@@ -1455,16 +1920,47 @@ fn render_host_row(
     };
 
     let row_h = 28.0;
-    let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), row_h),
-        Sense::click(),
-    );
+    let sense = if drag.allow_drag {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), sense);
     let resp = resp
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("{} (double-click to connect)", host.hostname));
+        .on_hover_cursor(if drag.dragging_id.is_some() {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::PointingHand
+        })
+        .on_hover_text(format!(
+            "{} (double-click to connect, drag to reorder)",
+            host.hostname
+        ));
     let hovered = resp.hovered();
+    let is_being_dragged = drag.dragging_id == Some(host.id);
 
-    if hovered {
+    if drag.allow_drag && resp.drag_started() {
+        drag.started_drag = Some(host.id);
+    }
+
+    let mut drop_line_y: Option<f32> = None;
+    if let Some(drag_id) = drag.dragging_id {
+        if drag_id != host.id {
+            if let Some(pos) = ui.ctx().input(|i| i.pointer.hover_pos()) {
+                if rect.contains(pos) {
+                    if pos.y < rect.center().y {
+                        drag.drop_target = Some(MoveTarget::Before(host.id));
+                        drop_line_y = Some(rect.top());
+                    } else {
+                        drag.drop_target = Some(MoveTarget::After(host.id));
+                        drop_line_y = Some(rect.bottom());
+                    }
+                }
+            }
+        }
+    }
+
+    if hovered && drag.dragging_id.is_none() {
         ui.painter()
             .rect_filled(rect, egui::CornerRadius::same(5), theme::BG_HOVER);
     }
@@ -1475,17 +1971,49 @@ fn render_host_row(
         3.5,
         dot_col,
     );
-    painter.text(
+
+    let name_right = if has_sessions {
+        rect.right() - 28.0
+    } else {
+        rect.right() - 8.0
+    };
+    let name_clip = egui::Rect::from_min_max(
+        egui::Pos2::new(rect.left() + 24.0 + indent, rect.top()),
+        egui::Pos2::new(name_right, rect.bottom()),
+    );
+    painter.with_clip_rect(name_clip).text(
         egui::Pos2::new(rect.left() + 25.0 + indent, rect.center().y.round()),
         egui::Align2::LEFT_CENTER,
         &host.name,
         egui::FontId::proportional(14.0),
-        if is_live || hovered {
+        if is_being_dragged {
+            theme::TEXT_MUTED
+        } else if has_sessions || hovered {
             theme::TEXT_PRIMARY
         } else {
             theme::TEXT_SECONDARY
         },
     );
+
+    if has_sessions {
+        painter.text(
+            egui::Pos2::new(rect.right() - 8.0, rect.center().y.round()),
+            egui::Align2::RIGHT_CENTER,
+            format!("{}", host_sessions.len()),
+            egui::FontId::monospace(11.5),
+            theme::TEXT_MUTED,
+        );
+    }
+
+    if let Some(y) = drop_line_y {
+        painter.line_segment(
+            [
+                egui::Pos2::new(rect.left() + indent, y),
+                egui::Pos2::new(rect.right(), y),
+            ],
+            Stroke::new(2.0, theme::ACCENT),
+        );
+    }
 
     if resp.double_clicked() {
         *action = Some(SidebarAction::ConnectHost(host.id));
@@ -1514,6 +2042,197 @@ fn render_host_row(
             .clicked()
         {
             *action = Some(SidebarAction::DeleteNode(host.id));
+            ui.close();
+        }
+    });
+
+    // Nested open sessions directly under this host
+    let multi = host_sessions.len() > 1;
+    for (idx, sess) in host_sessions.iter().enumerate() {
+        let label = if !sess.remote_title.is_empty() {
+            if multi {
+                format!("#{} · {}", idx + 1, sess.remote_title)
+            } else {
+                sess.remote_title.clone()
+            }
+        } else {
+            format!("Session {}", idx + 1)
+        };
+        render_session_child_row(ui, sess, &label, indent + 14.0, true, action);
+    }
+}
+
+fn render_session_child_row(
+    ui: &mut egui::Ui,
+    sess: &SidebarSessionInfo,
+    label: &str,
+    indent: f32,
+    draw_tree_guide: bool,
+    action: &mut Option<SidebarAction>,
+) {
+    let row_h = 25.0;
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), row_h),
+        Sense::click(),
+    );
+
+    let close_size = 18.0;
+    let close_rect = egui::Rect::from_center_size(
+        egui::Pos2::new(rect.right() - 12.0, rect.center().y),
+        Vec2::splat(close_size),
+    );
+    let close_resp = ui
+        .interact(
+            close_rect,
+            ui.make_persistent_id(("sidebar_session_close", sess.session_id)),
+            Sense::click(),
+        )
+        .on_hover_text("Close session")
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let row_hovered = resp.hovered() || close_resp.hovered();
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let painter = ui.painter();
+
+    // Subtle vertical tree connector line aligning under the parent host dot
+    if draw_tree_guide {
+        let guide_x = rect.left() + indent;
+        painter.line_segment(
+            [
+                egui::Pos2::new(guide_x, rect.top()),
+                egui::Pos2::new(guide_x, rect.bottom()),
+            ],
+            Stroke::new(1.0, theme::BORDER_SUBTLE),
+        );
+    }
+
+    let bg_rect = egui::Rect::from_min_max(
+        egui::Pos2::new(
+            rect.left() + if draw_tree_guide { indent + 5.0 } else { 0.0 },
+            rect.top() + 1.0,
+        ),
+        egui::Pos2::new(rect.right(), rect.bottom() - 1.0),
+    );
+
+    let fill = if sess.is_focused {
+        theme::BG_SELECTED
+    } else if row_hovered {
+        theme::BG_HOVER
+    } else if sess.is_active_tab {
+        theme::BG_ELEVATED
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(bg_rect, egui::CornerRadius::same(5), fill);
+    }
+
+    if sess.is_focused {
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                egui::Pos2::new(bg_rect.left(), bg_rect.top() + 4.0),
+                Vec2::new(2.0, bg_rect.height() - 8.0),
+            ),
+            1.0,
+            theme::ACCENT,
+        );
+    }
+
+    // Status dot
+    let dot_x = bg_rect.left() + 10.0;
+    painter.circle_filled(
+        egui::Pos2::new(dot_x, rect.center().y),
+        3.0,
+        status_color(&sess.status),
+    );
+
+    // Reserve right space for split badge / close button
+    let show_close = row_hovered || sess.is_focused;
+    let right_pad = if show_close {
+        24.0
+    } else if sess.in_split {
+        22.0
+    } else {
+        8.0
+    };
+    let text_left = dot_x + 9.0;
+    let text_clip = egui::Rect::from_min_max(
+        egui::Pos2::new(text_left, rect.top()),
+        egui::Pos2::new((rect.right() - right_pad).max(text_left), rect.bottom()),
+    );
+    painter.with_clip_rect(text_clip).text(
+        egui::Pos2::new(text_left, rect.center().y.round()),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(12.5),
+        if sess.is_focused || row_hovered {
+            theme::TEXT_PRIMARY
+        } else {
+            theme::TEXT_SECONDARY
+        },
+    );
+
+    if show_close {
+        if close_resp.hovered() {
+            painter.rect_filled(close_rect, 4.0, theme::BORDER_STRONG);
+        }
+        painter.text(
+            close_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "×",
+            egui::FontId::proportional(13.0),
+            if close_resp.hovered() {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_MUTED
+            },
+        );
+    } else if sess.in_split {
+        painter.text(
+            egui::Pos2::new(rect.right() - 10.0, rect.center().y.round()),
+            egui::Align2::RIGHT_CENTER,
+            "◫",
+            egui::FontId::proportional(11.0),
+            theme::TEXT_MUTED,
+        );
+    }
+
+    if close_resp.clicked() {
+        *action = Some(SidebarAction::CloseSession(sess.session_id));
+    } else if resp.clicked() {
+        *action = Some(SidebarAction::FocusSession(sess.session_id));
+    }
+
+    resp.context_menu(|ui| {
+        if ui.button("Focus Session").clicked() {
+            *action = Some(SidebarAction::FocusSession(sess.session_id));
+            ui.close();
+        }
+        if ui.button("Split Right (Ctrl+Shift+D)").clicked() {
+            *action = Some(SidebarAction::SplitSession(
+                sess.session_id,
+                SplitAxis::Horizontal,
+            ));
+            ui.close();
+        }
+        if ui.button("Split Down (Ctrl+Shift+E)").clicked() {
+            *action = Some(SidebarAction::SplitSession(
+                sess.session_id,
+                SplitAxis::Vertical,
+            ));
+            ui.close();
+        }
+        if !sess.status.is_connected() && ui.button("Reconnect").clicked() {
+            *action = Some(SidebarAction::ReconnectSession(sess.session_id));
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .button(RichText::new("Close Session").color(theme::STATUS_RED))
+            .clicked()
+        {
+            *action = Some(SidebarAction::CloseSession(sess.session_id));
             ui.close();
         }
     });
@@ -1592,7 +2311,7 @@ enum WindowBtnKind {
 }
 
 fn window_caption_button(ui: &mut egui::Ui, kind: WindowBtnKind, tooltip: &str) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(46.0, 40.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(46.0, 36.0), Sense::click());
     let resp = resp
         .on_hover_text(tooltip)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1758,12 +2477,13 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Configure native Windows HWND properties to eliminate resize flash/jitter and keep GPU usage low:
+/// Configure native Windows HWND properties to eliminate resize flash/jitter and match the active
+/// monitor's native refresh rate:
 /// - Solid `#0B0D11` background brush matching `theme::BG_CANVAS`
 /// - Native Windows 11 dark DWM mode & rounded corners
 /// - Strip `CS_HREDRAW | CS_VREDRAW`, suppress `WM_ERASEBKGND`, and pin `WM_NCCALCSIZE` top-left
-/// - Pace BOTH `WM_SIZE` and `WM_PAINT` during active border drags to ~60 Hz (with trailing flush
-///   and immediate flush on release) for smooth live resize without 240Hz DX12 ResizeBuffers spikes
+/// - Pace BOTH `WM_SIZE` and `WM_PAINT` during active border drags to the current monitor's native
+///   refresh rate (e.g. 239 Hz / 144 Hz / 60 Hz, dynamically re-queried when moving between monitors)
 fn configure_win32_window(cc: &eframe::CreationContext<'_>) {
     #[cfg(not(windows))]
     {
@@ -1782,25 +2502,53 @@ fn configure_win32_window(cc: &eframe::CreationContext<'_>) {
             DWMWCP_ROUND, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
             DwmSetWindowAttribute,
         };
-        use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, ValidateRect};
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateSolidBrush, DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+            ValidateRect,
+        };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CS_HREDRAW, CS_VREDRAW, CallWindowProcW, GCL_STYLE, GCLP_HBRBACKGROUND, GWLP_WNDPROC,
             GetClassLongPtrW, KillTimer, SIZE_RESTORED, SetClassLongPtrW, SetTimer,
-            SetWindowLongPtrW, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_NCCALCSIZE,
-            WM_PAINT, WM_SIZE, WM_TIMER, WNDPROC, WVR_ALIGNLEFT, WVR_ALIGNTOP,
+            SetWindowLongPtrW, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+            WM_EXITSIZEMOVE, WM_NCCALCSIZE, WM_PAINT, WM_SIZE, WM_TIMER, WNDPROC, WVR_ALIGNLEFT,
+            WVR_ALIGNTOP,
         };
 
         const RESIZE_FLUSH_TIMER_ID: usize = 0x4744_5253; // "GDRS"
-        const MIN_LIVE_RESIZE_INTERVAL_MS: u64 = 16; // ~60 Hz cap during active border drag
 
         static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
         static IN_SIZE_MOVE: AtomicBool = AtomicBool::new(false);
-        static LAST_RESIZE_MS: AtomicU64 = AtomicU64::new(0);
+        static LAST_RESIZE_US: AtomicU64 = AtomicU64::new(0);
+        static FRAME_INTERVAL_US: AtomicU64 = AtomicU64::new(16_667);
         static PENDING_RESIZE_LPARAM: AtomicIsize = AtomicIsize::new(0);
         static EPOCH: OnceLock<Instant> = OnceLock::new();
 
-        fn now_ms() -> u64 {
-            EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+        fn now_us() -> u64 {
+            EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+        }
+
+        unsafe fn refresh_monitor_hz(hwnd: HWND) {
+            let mut hz: u32 = 60;
+            let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            if !hmon.is_null() {
+                let mut mi: MONITORINFOEXW = unsafe { std::mem::zeroed() };
+                mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+                if unsafe { GetMonitorInfoW(hmon, &mut mi.monitorInfo) } != 0 {
+                    let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+                    dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+                    if unsafe {
+                        EnumDisplaySettingsW(mi.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm)
+                    } != 0
+                        && dm.dmDisplayFrequency >= 30
+                    {
+                        hz = dm.dmDisplayFrequency.clamp(30, 360);
+                    }
+                }
+            }
+            let interval_us = 1_000_000u64 / hz as u64;
+            FRAME_INTERVAL_US.store(interval_us, Ordering::Release);
+            crate::ssh::session::set_display_refresh_hz(hz);
         }
 
         unsafe extern "system" fn ghostdeck_wndproc(
@@ -1818,10 +2566,16 @@ fn configure_win32_window(cc: &eframe::CreationContext<'_>) {
 
             match msg {
                 WM_ERASEBKGND => return 1,
+                WM_DISPLAYCHANGE | WM_DPICHANGED => unsafe {
+                    refresh_monitor_hz(hwnd);
+                },
                 WM_ENTERSIZEMOVE => {
+                    unsafe {
+                        refresh_monitor_hz(hwnd);
+                    }
                     IN_SIZE_MOVE.store(true, Ordering::Release);
                     PENDING_RESIZE_LPARAM.store(0, Ordering::Release);
-                    LAST_RESIZE_MS.store(0, Ordering::Release);
+                    LAST_RESIZE_US.store(0, Ordering::Release);
                 }
                 WM_EXITSIZEMOVE => {
                     IN_SIZE_MOVE.store(false, Ordering::Release);
@@ -1843,7 +2597,7 @@ fn configure_win32_window(cc: &eframe::CreationContext<'_>) {
                     }
                     let pending = PENDING_RESIZE_LPARAM.swap(0, Ordering::AcqRel);
                     if pending != 0 {
-                        LAST_RESIZE_MS.store(now_ms(), Ordering::Release);
+                        LAST_RESIZE_US.store(now_us(), Ordering::Release);
                         unsafe {
                             CallWindowProcW(orig, hwnd, WM_SIZE, SIZE_RESTORED as usize, pending);
                         }
@@ -1851,11 +2605,12 @@ fn configure_win32_window(cc: &eframe::CreationContext<'_>) {
                     return 0;
                 }
                 WM_PAINT if IN_SIZE_MOVE.load(Ordering::Acquire) => {
-                    // While a deferred WM_SIZE is pending inside the 16ms budget, validate the
+                    // While a deferred WM_SIZE is pending inside the native frame budget, validate the
                     // client rect so Windows doesn't trigger extra DX12 Suboptimal/ResizeBuffers passes.
-                    let t = now_ms();
-                    let last = LAST_RESIZE_MS.load(Ordering::Acquire);
-                    if last != 0 && t.saturating_sub(last) < MIN_LIVE_RESIZE_INTERVAL_MS {
+                    let t = now_us();
+                    let last = LAST_RESIZE_US.load(Ordering::Acquire);
+                    let budget = FRAME_INTERVAL_US.load(Ordering::Acquire);
+                    if last != 0 && t.saturating_sub(last) < budget {
                         unsafe {
                             ValidateRect(hwnd, std::ptr::null());
                         }
@@ -1863,16 +2618,18 @@ fn configure_win32_window(cc: &eframe::CreationContext<'_>) {
                     }
                 }
                 WM_SIZE if IN_SIZE_MOVE.load(Ordering::Acquire) && wparam == SIZE_RESTORED as usize => {
-                    let t = now_ms();
-                    let last = LAST_RESIZE_MS.load(Ordering::Acquire);
-                    if last != 0 && t.saturating_sub(last) < MIN_LIVE_RESIZE_INTERVAL_MS {
+                    let t = now_us();
+                    let last = LAST_RESIZE_US.load(Ordering::Acquire);
+                    let budget = FRAME_INTERVAL_US.load(Ordering::Acquire);
+                    if last != 0 && t.saturating_sub(last) < budget {
                         PENDING_RESIZE_LPARAM.store(lparam, Ordering::Release);
+                        let flush_ms = ((budget / 1000).max(4) as u32) + 2;
                         unsafe {
-                            SetTimer(hwnd, RESIZE_FLUSH_TIMER_ID, 18, None);
+                            SetTimer(hwnd, RESIZE_FLUSH_TIMER_ID, flush_ms, None);
                         }
                         return 0;
                     }
-                    LAST_RESIZE_MS.store(t, Ordering::Release);
+                    LAST_RESIZE_US.store(t, Ordering::Release);
                     PENDING_RESIZE_LPARAM.store(0, Ordering::Release);
                     unsafe {
                         let _ = KillTimer(hwnd, RESIZE_FLUSH_TIMER_ID);
@@ -1900,6 +2657,8 @@ fn configure_win32_window(cc: &eframe::CreationContext<'_>) {
         let hwnd = win32.hwnd.get() as HWND;
 
         unsafe {
+            refresh_monitor_hz(hwnd);
+
             // Match theme::BG_CANVAS (#0B0D11 -> COLORREF 0x00BBGGRR)
             let brush = CreateSolidBrush(0x0011_0D0B);
             if !brush.is_null() {

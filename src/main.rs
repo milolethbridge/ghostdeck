@@ -9,6 +9,12 @@ mod vt;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> eframe::Result<()> {
+    // Hidden elevated ConPTY helper mode launched via UAC ("runas") for Admin local terminals.
+    // Exits before initializing tracing, eframe, or wgpu so overhead is minimal (<3 MB RAM).
+    if let Some(code) = ssh::local::maybe_run_elevated_conpty_helper() {
+        std::process::exit(code);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("ghostdeck=info".parse().unwrap()))
         .init();

@@ -69,6 +69,11 @@ pub const GHOSTTY_TERMINAL_DATA_TITLE: c_int = 12;
 pub const GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE: c_int = 32;
 pub const GHOSTTY_TERMINAL_DATA_MODE: c_int = 37;
 
+// Render state dirty flags (render.h)
+pub const GHOSTTY_RENDER_STATE_DIRTY_FALSE: c_int = 0;
+pub const GHOSTTY_RENDER_STATE_DIRTY_PARTIAL: c_int = 1;
+pub const GHOSTTY_RENDER_STATE_DIRTY_FULL: c_int = 2;
+
 // Render state data queries (render.h)
 pub const GHOSTTY_RENDER_STATE_DATA_COLS: c_int = 1;
 pub const GHOSTTY_RENDER_STATE_DATA_ROWS: c_int = 2;
@@ -78,14 +83,28 @@ pub const GHOSTTY_RENDER_STATE_DATA_CURSOR: c_int = 18;
 pub const GHOSTTY_RENDER_STATE_DATA_COLORS: c_int = 19;
 
 // Render state row data queries (render.h)
+pub const GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY: c_int = 1;
 pub const GHOSTTY_RENDER_STATE_ROW_DATA_CELLS: c_int = 3;
+pub const GHOSTTY_RENDER_STATE_ROW_DATA_CELLS_RAW: c_int = 5;
 
 // Render state row cells data queries (render.h)
 pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW: c_int = 1;
 pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE: c_int = 2;
 pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR: c_int = 5;
 pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR: c_int = 6;
+pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING: c_int = 8;
 pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8: c_int = 9;
+
+// Style color tags (style.h)
+pub const GHOSTTY_STYLE_COLOR_NONE: u8 = 0;
+pub const GHOSTTY_STYLE_COLOR_PALETTE: u8 = 1;
+pub const GHOSTTY_STYLE_COLOR_RGB: u8 = 2;
+
+// Cell content tags (screen.h)
+pub const GHOSTTY_CELL_CONTENT_CODEPOINT: u32 = 0;
+pub const GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME: u32 = 1;
+pub const GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE: u32 = 2;
+pub const GHOSTTY_CELL_CONTENT_BG_COLOR_RGB: u32 = 3;
 
 // Cell data queries (screen.h)
 pub const GHOSTTY_CELL_DATA_WIDE: c_int = 3;
@@ -171,6 +190,22 @@ pub struct GhosttyBuffer {
     pub ptr: *mut u8,
     pub cap: usize,
     pub len: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct GhosttyCellsView {
+    pub ptr: *const GhosttyCell,
+    pub len: usize,
+}
+
+impl Default for GhosttyCellsView {
+    fn default() -> Self {
+        Self {
+            ptr: std::ptr::null(),
+            len: 0,
+        }
+    }
 }
 
 #[repr(C)]
@@ -310,6 +345,9 @@ unsafe extern "C" {
         out: *mut c_void,
     ) -> GhosttyResult;
 
+    // ABI manifest
+    pub fn ghostty_type_json() -> *const c_char;
+
     // Row iterator
     pub fn ghostty_render_state_row_iterator_new(
         allocator: *const GhosttyAllocator,
@@ -318,6 +356,10 @@ unsafe extern "C" {
     pub fn ghostty_render_state_row_iterator_free(iterator: GhosttyRenderStateRowIterator);
     pub fn ghostty_render_state_row_iterator_next(
         iterator: GhosttyRenderStateRowIterator,
+    ) -> bool;
+    pub fn ghostty_render_state_row_iterator_next_dirty(
+        iterator: GhosttyRenderStateRowIterator,
+        out_y: *mut u16,
     ) -> bool;
     pub fn ghostty_render_state_row_get(
         iterator: GhosttyRenderStateRowIterator,
@@ -332,6 +374,10 @@ unsafe extern "C" {
     ) -> GhosttyResult;
     pub fn ghostty_render_state_row_cells_free(cells: GhosttyRenderStateRowCells);
     pub fn ghostty_render_state_row_cells_next(cells: GhosttyRenderStateRowCells) -> bool;
+    pub fn ghostty_render_state_row_cells_select(
+        cells: GhosttyRenderStateRowCells,
+        x: u16,
+    ) -> GhosttyResult;
     pub fn ghostty_render_state_row_cells_get(
         cells: GhosttyRenderStateRowCells,
         data: c_int,

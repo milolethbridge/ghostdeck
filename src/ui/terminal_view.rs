@@ -9,8 +9,11 @@ use egui::{
 };
 
 use crate::ssh::SessionHandle;
+use crate::ui::terminal_gpu::{
+    SharedGlyphAtlas, SharedPaneStaging, TerminalPaintCallback, sync_term_direct_to_gpu,
+};
 use crate::ui::theme;
-use crate::vt::{CursorShape, Rgb, TerminalKey, TerminalMods, TerminalSnapshot};
+use crate::vt::{CursorShape, RenderFrameMeta, Rgb, TerminalKey, TerminalMods, TerminalSnapshot};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GridSelection {
@@ -30,22 +33,22 @@ impl GridSelection {
         }
     }
 
-    pub fn contains(&self, col: usize, row: usize) -> bool {
-        if !self.active {
-            return false;
+    pub fn row_range(&self, row: usize, cols: usize) -> Option<(usize, usize)> {
+        if !self.active || cols == 0 {
+            return None;
         }
         let ((sc, sr), (ec, er)) = self.normalized();
         if row < sr || row > er {
-            return false;
+            return None;
         }
         if sr == er {
-            col >= sc && col <= ec
+            Some((sc, ec))
         } else if row == sr {
-            col >= sc
+            Some((sc, cols - 1))
         } else if row == er {
-            col <= ec
+            Some((0, ec))
         } else {
-            true
+            Some((0, cols - 1))
         }
     }
 }
@@ -57,26 +60,22 @@ pub struct TerminalViewState {
     pub remote_sent_size: (u16, u16),
     /// Debounced remote SSH PTY resize: (cols, rows, last_changed_time)
     pub pending_remote_resize: Option<(u16, u16, f64)>,
+    /// Zero-clone shared GPU cell staging buffer for single-draw-call DX12 rendering.
+    pub staging: SharedPaneStaging,
 }
 
 fn to_color32(rgb: Rgb) -> Color32 {
     Color32::from_rgb(rgb.r, rgb.g, rgb.b)
 }
 
-fn dim_color(c: Color32) -> Color32 {
-    Color32::from_rgb(
-        ((c.r() as u16 * 65) / 100) as u8,
-        ((c.g() as u16 * 65) / 100) as u8,
-        ((c.b() as u16 * 65) / 100) as u8,
-    )
-}
-
 /// Draw a single terminal pane and handle keyboard, scroll, selection, and resize events.
 /// Returns `true` if this pane was clicked/focused.
+#[allow(clippy::too_many_arguments)]
 pub fn show_terminal_pane(
     ui: &mut Ui,
     session: &Arc<SessionHandle>,
     view_state: &mut TerminalViewState,
+    glyph_atlas: &SharedGlyphAtlas,
     font_size: f32,
     is_focused: bool,
     modal_open: bool,
@@ -107,47 +106,22 @@ pub fn show_terminal_pane(
     let target_rows = (inner_h / cell_h).floor().clamp(4.0, 200.0) as u16;
     let now = ui.ctx().input(|i| i.time);
 
-    // Resize libghostty-vt locally right away (<0.1ms) so the grid continuously fills the pane
-    // with zero trailing blank bands, while debouncing remote SSH PTY `window_change` (80ms)
-    // so dragging the window edge never floods the remote shell with SIGWINCH redraws.
-    let snapshot: Arc<TerminalSnapshot> = {
-        let mut term = session.terminal.lock().unwrap();
-        term.resize(target_cols, target_rows, cell_w.round() as u32, cell_h.round() as u32);
-        term.snapshot()
-    };
+    let font_size_px = font_size * ppp;
+    let cell_w_px = (cell_w * ppp).round().max(1.0);
+    let cell_h_px = (cell_h * ppp).round().max(1.0);
 
-    if view_state.remote_sent_size == (0, 0) {
-        view_state.remote_sent_size = (target_cols, target_rows);
-        session.resize(target_cols, target_rows);
-    } else if (target_cols, target_rows) != view_state.remote_sent_size {
-        match view_state.pending_remote_resize {
-            Some((pc, pr, since)) if pc == target_cols && pr == target_rows => {
-                if now - since >= 0.08 {
-                    view_state.remote_sent_size = (target_cols, target_rows);
-                    view_state.pending_remote_resize = None;
-                    session.resize(target_cols, target_rows);
-                } else {
-                    ui.ctx().request_repaint_after(Duration::from_millis(30));
-                }
-            }
-            _ => {
-                view_state.pending_remote_resize = Some((target_cols, target_rows, now));
-                ui.ctx().request_repaint_after(Duration::from_millis(85));
-            }
-        }
-    } else {
-        view_state.pending_remote_resize = None;
-    }
-
+    // Resize libghostty-vt locally right away (<0.1ms) and stream dirty rows directly into
+    // the GPU staging buffer in ONE pass (zero CellSnapshot, zero CellText, zero .to_vec() clones!).
+    // Note: if mouse selection changes below on this frame, we sync selection cleanly right before painting.
     let origin = Pos2::new(snap_px(rect.left()) + pad_x, snap_px(rect.top()) + pad_y);
 
-    // Mouse selection handling
+    // Mouse selection handling (uses target_cols/target_rows which match post-resize grid)
     let pos_to_cell = |pos: Pos2| -> (usize, usize) {
         let col = ((pos.x - origin.x) / cell_w).floor().max(0.0) as usize;
         let row = ((pos.y - origin.y) / cell_h).floor().max(0.0) as usize;
         (
-            col.min(snapshot.cols.saturating_sub(1) as usize),
-            row.min(snapshot.rows.saturating_sub(1) as usize),
+            col.min(target_cols.saturating_sub(1) as usize),
+            row.min(target_rows.saturating_sub(1) as usize),
         )
     };
 
@@ -174,7 +148,8 @@ pub fn show_terminal_pane(
     // Right-click paste (classic terminal UX) or copy if text is selected
     if response.secondary_clicked() {
         if view_state.selection.active {
-            let copied = extract_selection_text(&snapshot, view_state.selection);
+            let snap = session.terminal.lock().unwrap().snapshot();
+            let copied = extract_selection_text(&snap, view_state.selection);
             if !copied.is_empty() {
                 set_clipboard_text(&copied);
                 view_state.selection.active = false;
@@ -244,13 +219,13 @@ pub fn show_terminal_pane(
                     // Shift+PageUp / Shift+PageDown for scrollback
                     if modifiers.shift && *key == Key::PageUp {
                         if let Ok(mut term) = session.terminal.lock() {
-                            term.scroll_delta(-(snapshot.rows as isize / 2));
+                            term.scroll_delta(-(target_rows as isize / 2));
                         }
                         continue;
                     }
                     if modifiers.shift && *key == Key::PageDown {
                         if let Ok(mut term) = session.terminal.lock() {
-                            term.scroll_delta(snapshot.rows as isize / 2);
+                            term.scroll_delta(target_rows as isize / 2);
                         }
                         continue;
                     }
@@ -353,7 +328,8 @@ pub fn show_terminal_pane(
         }
 
         if handled_copy && view_state.selection.active {
-            let copied = extract_selection_text(&snapshot, view_state.selection);
+            let snap = session.terminal.lock().unwrap().snapshot();
+            let copied = extract_selection_text(&snap, view_state.selection);
             if !copied.is_empty() {
                 set_clipboard_text(&copied);
             }
@@ -375,99 +351,81 @@ pub fn show_terminal_pane(
         }
     }
 
-    // Paint terminal grid on GPU
-    let painter = ui.painter_at(rect);
-    let default_bg = to_color32(snapshot.default_bg);
-    painter.rect_filled(rect, 0.0, default_bg);
+    // Single-pass direct VT → GPU cell sync (after input & selection updates so zero extra passes!)
+    let meta: RenderFrameMeta = {
+        let mut term = session.terminal.lock().unwrap();
+        term.resize(
+            target_cols,
+            target_rows,
+            cell_w.round() as u32,
+            cell_h.round() as u32,
+        );
+        let mut staging = view_state.staging.0.lock().unwrap();
+        let mut atlas = glyph_atlas.0.lock().unwrap();
+        sync_term_direct_to_gpu(
+            &mut term,
+            &mut staging,
+            &mut atlas,
+            view_state.selection,
+            font_size_px,
+            cell_h_px,
+        )
+    };
 
-    for (row_idx, row) in snapshot.grid.iter().enumerate() {
-        let y = origin.y + row_idx as f32 * cell_h;
-        let mut col_idx = 0usize;
-        while col_idx < row.cells.len() {
-            let cell = &row.cells[col_idx];
-            if cell.spacer {
-                col_idx += 1;
-                continue;
-            }
-
-            let selected = view_state.selection.contains(col_idx, row_idx);
-            let mut fg = to_color32(cell.fg);
-            let mut bg = cell.bg.map(to_color32);
-
-            if cell.inverse {
-                let old_fg = fg;
-                fg = bg.unwrap_or(default_bg);
-                bg = Some(old_fg);
-            }
-            if selected {
-                bg = Some(theme::ACCENT_SOFT);
-                fg = theme::TEXT_PRIMARY;
-            }
-            if cell.faint {
-                fg = dim_color(fg);
-            }
-
-            // Batched egui::Painter text runs
-            let start_col = col_idx;
-            let mut run_text = String::new();
-            let mut span_cols = 0usize;
-
-            if cell.wide {
-                run_text.push_str(&cell.text);
-                span_cols = 2;
-                col_idx += 1;
-            } else {
-                while col_idx < row.cells.len() {
-                    let c = &row.cells[col_idx];
-                    if c.spacer || c.wide {
-                        break;
-                    }
-                    let c_sel = view_state.selection.contains(col_idx, row_idx);
-                    let mut c_fg = to_color32(c.fg);
-                    let mut c_bg = c.bg.map(to_color32);
-                    if c.inverse {
-                        let tmp = c_fg;
-                        c_fg = c_bg.unwrap_or(default_bg);
-                        c_bg = Some(tmp);
-                    }
-                    if c_sel {
-                        c_bg = Some(theme::ACCENT_SOFT);
-                        c_fg = theme::TEXT_PRIMARY;
-                    }
-                    if c.faint {
-                        c_fg = dim_color(c_fg);
-                    }
-                    if c_fg != fg
-                        || c_bg != bg
-                        || c.underline != cell.underline
-                        || c.strikethrough != cell.strikethrough
-                        || c.bold != cell.bold
-                    {
-                        break;
-                    }
-                    if c.text.is_empty() {
-                        run_text.push(' ');
-                    } else {
-                        run_text.push_str(&c.text);
-                    }
-                    span_cols += 1;
-                    col_idx += 1;
+    if view_state.remote_sent_size == (0, 0) {
+        view_state.remote_sent_size = (target_cols, target_rows);
+        session.resize(target_cols, target_rows);
+    } else if (target_cols, target_rows) != view_state.remote_sent_size {
+        match view_state.pending_remote_resize {
+            Some((pc, pr, since)) if pc == target_cols && pr == target_rows => {
+                if now - since >= 0.08 {
+                    view_state.remote_sent_size = (target_cols, target_rows);
+                    view_state.pending_remote_resize = None;
+                    session.resize(target_cols, target_rows);
+                } else {
+                    ui.ctx().request_repaint_after(Duration::from_millis(30));
                 }
             }
-
-            let x = origin.x + start_col as f32 * cell_w;
-            let run_w = span_cols as f32 * cell_w;
-
-            if let Some(bg_col) = bg {
-                painter.rect_filled(
-                    Rect::from_min_size(Pos2::new(x, y), Vec2::new(run_w, cell_h)),
-                    0.0,
-                    bg_col,
-                );
+            _ => {
+                view_state.pending_remote_resize = Some((target_cols, target_rows, now));
+                ui.ctx().request_repaint_after(Duration::from_millis(85));
             }
+        }
+    } else {
+        view_state.pending_remote_resize = None;
+    }
 
-            if run_text.bytes().any(|b| b != b' ') {
-                let draw_font = if cell.bold {
+    // Paint terminal grid in 1 instanced DX12 GPU draw call (blank cells culled, zero clones!)
+    let painter = ui.painter_at(rect);
+    let default_bg = to_color32(meta.default_bg);
+    painter.rect_filled(rect, 0.0, default_bg);
+
+    let rect_w_px = ((rect.right() * ppp).round() - (rect.left() * ppp).round()).max(1.0);
+    let rect_h_px = ((rect.bottom() * ppp).round() - (rect.top() * ppp).round()).max(1.0);
+
+    painter.add(eframe::egui_wgpu::Callback::new_paint_callback(
+        rect,
+        TerminalPaintCallback {
+            session_id: session.id,
+            pad_x_px: pad_x_px as f32,
+            pad_y_px: pad_y_px as f32,
+            cell_w_px,
+            cell_h_px,
+            default_bg,
+            rect_w_px,
+            rect_h_px,
+            atlas: glyph_atlas.clone(),
+            staging: view_state.staging.clone(),
+        },
+    ));
+
+    // Rare fallback overlay (color emojis, CJK, multi-codepoint graphemes not in JetBrains Mono)
+    if let Ok(staging) = view_state.staging.0.lock() {
+        for row_fbs in &staging.row_fallbacks {
+            for fb in row_fbs {
+                let x = origin.x + fb.col as f32 * cell_w;
+                let y = origin.y + fb.row as f32 * cell_h;
+                let draw_font = if fb.bold {
                     bold_font_id.clone()
                 } else {
                     font_id.clone()
@@ -475,34 +433,19 @@ pub fn show_terminal_pane(
                 painter.text(
                     Pos2::new(snap_px(x), snap_px(y + 1.0)),
                     Align2::LEFT_TOP,
-                    &run_text,
+                    &fb.text,
                     draw_font,
-                    fg,
-                );
-            }
-
-            if cell.underline {
-                let uy = y + cell_h - 2.0;
-                painter.line_segment(
-                    [Pos2::new(x, uy), Pos2::new(x + run_w, uy)],
-                    Stroke::new(1.0, fg),
-                );
-            }
-            if cell.strikethrough {
-                let sy = y + cell_h * 0.52;
-                painter.line_segment(
-                    [Pos2::new(x, sy), Pos2::new(x + run_w, sy)],
-                    Stroke::new(1.0, fg),
+                    fb.fg,
                 );
             }
         }
     }
 
     // Draw terminal cursor on top of text
-    if snapshot.cursor.visible && snapshot.cursor.in_viewport {
-        let cx = origin.x + snapshot.cursor.x as f32 * cell_w;
-        let cy = origin.y + snapshot.cursor.y as f32 * cell_h;
-        let cur_col = to_color32(snapshot.cursor.color);
+    if meta.cursor.visible && meta.cursor.in_viewport {
+        let cx = origin.x + meta.cursor.x as f32 * cell_w;
+        let cy = origin.y + meta.cursor.y as f32 * cell_h;
+        let cur_col = to_color32(meta.cursor.color);
         let cur_rect = Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cell_w, cell_h));
 
         if !is_focused {
@@ -513,7 +456,7 @@ pub fn show_terminal_pane(
                 StrokeKind::Inside,
             );
         } else {
-            match snapshot.cursor.shape {
+            match meta.cursor.shape {
                 CursorShape::Bar => {
                     painter.rect_filled(
                         Rect::from_min_size(Pos2::new(cx, cy + 1.0), Vec2::new(2.0, cell_h - 2.0)),
@@ -542,12 +485,12 @@ pub fn show_terminal_pane(
     }
 
     // Subtle scrollback indicator bar on the right edge
-    if snapshot.scrollbar.total > snapshot.scrollbar.len && snapshot.scrollbar.len > 0 {
+    if meta.scrollbar.total > meta.scrollbar.len && meta.scrollbar.len > 0 {
         let track_h = rect.height() - 12.0;
-        let frac_h = (snapshot.scrollbar.len as f32 / snapshot.scrollbar.total as f32).clamp(0.05, 1.0);
+        let frac_h = (meta.scrollbar.len as f32 / meta.scrollbar.total as f32).clamp(0.05, 1.0);
         let thumb_h = (track_h * frac_h).max(18.0);
-        let max_offset = snapshot.scrollbar.total.saturating_sub(snapshot.scrollbar.len).max(1);
-        let frac_y = snapshot.scrollbar.offset as f32 / max_offset as f32;
+        let max_offset = meta.scrollbar.total.saturating_sub(meta.scrollbar.len).max(1);
+        let frac_y = meta.scrollbar.offset as f32 / max_offset as f32;
         let thumb_y = rect.top() + 6.0 + frac_y * (track_h - thumb_h);
         painter.rect_filled(
             Rect::from_min_size(Pos2::new(rect.right() - 6.0, thumb_y), Vec2::new(3.5, thumb_h)),

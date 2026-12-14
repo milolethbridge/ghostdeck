@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -92,6 +93,8 @@ pub enum SessionCmd {
 pub struct SessionHandle {
     pub id: Uuid,
     pub host_id: Uuid,
+    pub is_local: bool,
+    pub is_admin: bool,
     pub display_name: String,
     pub target_summary: String,
     pub color_tag: Option<String>,
@@ -127,6 +130,7 @@ pub struct SshManager {
 impl SshManager {
     pub fn new() -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .thread_name("ghostdeck-ssh")
             .build()
@@ -134,6 +138,16 @@ impl SshManager {
         Ok(Self {
             runtime: Arc::new(runtime),
         })
+    }
+
+    pub fn connect_local(
+        &self,
+        cols: u16,
+        rows: u16,
+        admin: bool,
+        repaint_ctx: Option<egui::Context>,
+    ) -> Result<Arc<SessionHandle>> {
+        crate::ssh::local::spawn_local_session(cols, rows, admin, repaint_ctx)
     }
 
     pub fn connect(
@@ -177,6 +191,8 @@ impl SshManager {
         let handle = Arc::new(SessionHandle {
             id,
             host_id: settings.host_id,
+            is_local: false,
+            is_admin: false,
             display_name: settings.display_name.clone(),
             target_summary: format!("{}@{}:{}", settings.username, settings.hostname, settings.port),
             color_tag: settings.color_tag.clone(),
@@ -690,29 +706,43 @@ async fn run_session_lifecycle(
     }
 
     let mut sftp_client: Option<SftpSession> = None;
+    let mut last_title = String::new();
+    let mut last_repaint = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
 
     loop {
         tokio::select! {
             msg = channel.wait() => {
                 match msg {
                     Some(ChannelMsg::Data { data }) => {
-                        let replies = write_term(&session.terminal, &data);
+                        let (replies, new_title) = if let Ok(mut t) = session.terminal.lock() {
+                            let replies = t.write(&data);
+                            let title = t.title();
+                            let new_title = if !title.is_empty() && title != last_title {
+                                last_title.clear();
+                                last_title.push_str(title);
+                                Some(last_title.clone())
+                            } else {
+                                None
+                            };
+                            (replies, new_title)
+                        } else {
+                            (Vec::new(), None)
+                        };
                         if !replies.is_empty() {
                             let _ = channel.data(&replies[..]).await;
                         }
-                        if let Ok(t) = session.terminal.lock() {
-                            let title = t.title().to_string();
-                            if !title.is_empty() {
-                                if let Ok(mut st) = session.state.lock() {
-                                    st.remote_title = title;
-                                }
+                        if let Some(title) = new_title {
+                            if let Ok(mut st) = session.state.lock() {
+                                st.remote_title = title;
                             }
                         }
-                        request_repaint(&repaint_ctx);
+                        request_repaint_coalesced(&repaint_ctx, &mut last_repaint);
                     }
                     Some(ChannelMsg::ExtendedData { data, .. }) => {
                         let _ = write_term(&session.terminal, &data);
-                        request_repaint(&repaint_ctx);
+                        request_repaint_coalesced(&repaint_ctx, &mut last_repaint);
                     }
                     Some(ChannelMsg::ExitStatus { exit_status }) => {
                         let note = format!("\r\n\x1b[2m[process exited with status {exit_status}]\x1b[0m\r\n");
@@ -996,7 +1026,7 @@ async fn refresh_sftp_dir(
         Ok((canonical, entries)) => {
             if let Ok(mut st) = state.lock() {
                 st.sftp.current_dir = canonical;
-                st.sftp.entries = entries;
+                st.sftp.entries = Arc::new(entries);
                 st.sftp.loading = false;
                 st.sftp.error_message = None;
             }
@@ -1041,8 +1071,34 @@ fn write_term(terminal: &Arc<Mutex<GhosttyTerm>>, bytes: &[u8]) -> Vec<u8> {
     }
 }
 
-fn request_repaint(ctx: &Option<egui::Context>) {
+/// Native display frame interval in microseconds (defaults to 60 Hz until queried from the active monitor).
+static DISPLAY_FRAME_INTERVAL_US: AtomicU64 = AtomicU64::new(16_667);
+
+/// Update the coalescing interval to match the active monitor's refresh rate (e.g. 239 Hz -> 4184 us).
+pub fn set_display_refresh_hz(hz: u32) {
+    let clamped = hz.clamp(30, 360) as u64;
+    DISPLAY_FRAME_INTERVAL_US.store(1_000_000 / clamped, Ordering::Release);
+}
+
+pub(crate) fn request_repaint(ctx: &Option<egui::Context>) {
     if let Some(c) = ctx {
         c.request_repaint();
+    }
+}
+
+pub(crate) fn request_repaint_coalesced(
+    ctx: &Option<egui::Context>,
+    last_repaint: &mut std::time::Instant,
+) {
+    let Some(c) = ctx else {
+        return;
+    };
+    let min_interval = Duration::from_micros(DISPLAY_FRAME_INTERVAL_US.load(Ordering::Acquire));
+    let now = std::time::Instant::now();
+    if now.duration_since(*last_repaint) >= min_interval {
+        *last_repaint = now;
+        c.request_repaint();
+    } else {
+        c.request_repaint_after(min_interval);
     }
 }

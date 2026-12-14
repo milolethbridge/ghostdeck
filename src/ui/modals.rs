@@ -23,6 +23,8 @@ pub struct CommandPaletteState {
 }
 
 pub enum PaletteAction {
+    ConnectLocal,
+    ConnectLocalAdmin,
     ConnectHost(Uuid),
     QuickConnect(String),
 }
@@ -31,6 +33,7 @@ pub fn show_command_palette(
     ctx: &egui::Context,
     palette: &mut CommandPaletteState,
     workspace: &Workspace,
+    local_pc_name: &str,
 ) -> Option<PaletteAction> {
     if !palette.open {
         return None;
@@ -38,6 +41,19 @@ pub fn show_command_palette(
 
     let mut action = None;
     let q = palette.query.trim().to_lowercase();
+
+    let show_local = q.is_empty()
+        || local_pc_name.to_lowercase().contains(&q)
+        || "powershell".contains(&q)
+        || "terminal".contains(&q)
+        || "shell".contains(&q);
+    let show_local_admin = show_local
+        || "admin".contains(&q)
+        || "administrator".contains(&q)
+        || "elevated".contains(&q)
+        || "uac".contains(&q)
+        || "sudo".contains(&q)
+        || "root".contains(&q);
 
     let all_hosts = workspace.all_hosts();
     let matches: Vec<_> = all_hosts
@@ -51,8 +67,9 @@ pub fn show_command_palette(
         .take(12)
         .collect();
 
+    let local_offset = usize::from(show_local) + usize::from(show_local_admin);
     let has_adhoc = !q.is_empty();
-    let total_items = matches.len() + usize::from(has_adhoc);
+    let total_items = local_offset + matches.len() + usize::from(has_adhoc);
     if total_items > 0 && palette.selected_idx >= total_items {
         palette.selected_idx = total_items - 1;
     }
@@ -109,7 +126,111 @@ pub fn show_command_palette(
             ui.add_space(4.0);
 
             ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                for (idx, (id, name, hostname, group_path)) in matches.iter().enumerate() {
+                if show_local {
+                    let is_sel = palette.selected_idx == 0;
+                    let fill = if is_sel {
+                        theme::BG_SELECTED
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let resp = egui::Frame::new()
+                        .fill(fill)
+                        .corner_radius(5)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(local_pc_name)
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.label(
+                                    RichText::new("PowerShell")
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(theme::STATUS_GREEN),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("This PC")
+                                                .small()
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                    },
+                                );
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                    if resp.hovered() {
+                        palette.selected_idx = 0;
+                    }
+                    if resp.clicked() || (enter_pressed && is_sel) {
+                        action = Some(PaletteAction::ConnectLocal);
+                        palette.open = false;
+                        enter_pressed = false;
+                    }
+                }
+
+                if show_local_admin {
+                    let admin_idx = usize::from(show_local);
+                    let is_sel = palette.selected_idx == admin_idx;
+                    let fill = if is_sel {
+                        theme::BG_SELECTED
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let resp = egui::Frame::new()
+                        .fill(fill)
+                        .corner_radius(5)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{local_pc_name} (Admin)"))
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.label(
+                                    RichText::new("Administrator PowerShell")
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(theme::STATUS_AMBER),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("This PC · UAC")
+                                                .small()
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                    },
+                                );
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                    if resp.hovered() {
+                        palette.selected_idx = admin_idx;
+                    }
+                    if resp.clicked() || (enter_pressed && is_sel) {
+                        action = Some(PaletteAction::ConnectLocalAdmin);
+                        palette.open = false;
+                        enter_pressed = false;
+                    }
+                }
+
+                for (i, (id, name, hostname, group_path)) in matches.iter().enumerate() {
+                    let idx = i + local_offset;
                     let is_sel = idx == palette.selected_idx;
                     let fill = if is_sel {
                         theme::BG_SELECTED
@@ -159,7 +280,7 @@ pub fn show_command_palette(
                 }
 
                 if has_adhoc {
-                    let adhoc_idx = matches.len();
+                    let adhoc_idx = local_offset + matches.len();
                     let is_sel = adhoc_idx == palette.selected_idx;
                     let fill = if is_sel {
                         theme::BG_SELECTED
@@ -806,6 +927,9 @@ pub fn show_node_editor(
                                     g.settings = settings;
                                 }
                             }
+                        }
+                        if !workspace.custom_order {
+                            workspace.sort_alphabetical();
                         }
                         let _ = workspace.save();
                         close = true;

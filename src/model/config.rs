@@ -255,6 +255,13 @@ pub struct WindowState {
     pub maximized: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveTarget {
+    Before(Uuid),
+    After(Uuid),
+    InsideGroup(Uuid),
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Workspace {
     #[serde(default = "default_version")]
@@ -263,6 +270,10 @@ pub struct Workspace {
     pub terminal_font_size: f32,
     #[serde(default)]
     pub window: WindowState,
+    /// When `false` (default), remote hosts & groups are kept sorted alphabetically.
+    /// Flips to `true` when the user drags-and-drops to customize the order.
+    #[serde(default)]
+    pub custom_order: bool,
     #[serde(default)]
     pub defaults: GroupSettings,
     #[serde(default)]
@@ -289,6 +300,7 @@ impl Default for Workspace {
             version: 1,
             terminal_font_size: 15.0,
             window: WindowState::default(),
+            custom_order: false,
             defaults,
             nodes: Vec::new(),
         }
@@ -304,12 +316,14 @@ impl Workspace {
     pub fn load_or_default() -> Self {
         let path = Self::config_path();
         if path.exists() {
-            match std::fs::read_to_string(&path)
+            if let Some(mut ws) = std::fs::read_to_string(&path)
                 .ok()
                 .and_then(|s| toml::from_str::<Workspace>(&s).ok())
             {
-                Some(ws) => return ws,
-                None => {}
+                if !ws.custom_order {
+                    ws.sort_alphabetical();
+                }
+                return ws;
             }
         }
         Self::default()
@@ -492,6 +506,20 @@ impl Workspace {
         walk(&self.nodes, name)
     }
 
+    pub fn contains_host(&self, host_id: Uuid) -> bool {
+        fn walk(nodes: &[TreeNode], host_id: Uuid) -> bool {
+            for n in nodes {
+                match n {
+                    TreeNode::Host(h) if h.id == host_id => return true,
+                    TreeNode::Group(g) if walk(&g.children, host_id) => return true,
+                    _ => {}
+                }
+            }
+            false
+        }
+        walk(&self.nodes, host_id)
+    }
+
     pub fn all_hosts(&self) -> Vec<(Uuid, String, String, Option<String>)> {
         let mut out = Vec::new();
         fn walk(
@@ -566,10 +594,85 @@ impl Workspace {
             if let Some(group) = self.find_group_mut(pid) {
                 group.children.push(node);
                 group.expanded = true;
+                if !self.custom_order {
+                    self.sort_alphabetical();
+                }
                 return;
             }
         }
         self.nodes.push(node);
+        if !self.custom_order {
+            self.sort_alphabetical();
+        }
+    }
+
+    /// Sort all remote hosts and groups alphabetically (groups first, case-insensitive).
+    pub fn sort_alphabetical(&mut self) {
+        fn sort_list(nodes: &mut [TreeNode]) {
+            nodes.sort_by(|a, b| {
+                let a_is_group = matches!(a, TreeNode::Group(_));
+                let b_is_group = matches!(b, TreeNode::Group(_));
+                b_is_group
+                    .cmp(&a_is_group)
+                    .then_with(|| a.name().to_lowercase().cmp(&b.name().to_lowercase()))
+                    .then_with(|| a.name().cmp(b.name()))
+            });
+            for node in nodes.iter_mut() {
+                if let TreeNode::Group(g) = node {
+                    sort_list(&mut g.children);
+                }
+            }
+        }
+        sort_list(&mut self.nodes);
+    }
+
+    /// Re-order or reparent a node via drag-and-drop and switch workspace into custom order mode.
+    pub fn move_node(&mut self, source_id: Uuid, target: MoveTarget) -> bool {
+        let target_id = match target {
+            MoveTarget::Before(id) | MoveTarget::After(id) | MoveTarget::InsideGroup(id) => id,
+        };
+        if source_id == target_id {
+            return false;
+        }
+        if node_contains_descendant(&self.nodes, source_id, target_id) {
+            return false;
+        }
+        let Some(node) = take_node(&mut self.nodes, source_id) else {
+            return false;
+        };
+        let inserted = match target {
+            MoveTarget::Before(tid) => insert_relative(&mut self.nodes, tid, node, false),
+            MoveTarget::After(tid) => insert_relative(&mut self.nodes, tid, node, true),
+            MoveTarget::InsideGroup(gid) => insert_into_group(&mut self.nodes, gid, node),
+        };
+        match inserted {
+            Ok(()) => {
+                self.custom_order = true;
+                true
+            }
+            Err(returned) => {
+                // Target vanished unexpectedly; restore safely at root.
+                self.nodes.push(returned);
+                false
+            }
+        }
+    }
+
+    pub fn node_name(&self, id: Uuid) -> Option<String> {
+        fn walk(nodes: &[TreeNode], id: Uuid) -> Option<String> {
+            for n in nodes {
+                if n.id() == id {
+                    return Some(n.name().to_string());
+                }
+                if let TreeNode::Group(g) = n {
+                    if let Some(found) = walk(&g.children, id) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        walk(&self.nodes, id)
     }
 
     pub fn remove_node(&mut self, id: Uuid) -> bool {
@@ -589,6 +692,92 @@ impl Workspace {
         }
         walk(&mut self.nodes, id)
     }
+}
+
+fn node_contains_descendant(nodes: &[TreeNode], ancestor_id: Uuid, needle_id: Uuid) -> bool {
+    fn contains_id(nodes: &[TreeNode], id: Uuid) -> bool {
+        for n in nodes {
+            if n.id() == id {
+                return true;
+            }
+            if let TreeNode::Group(g) = n {
+                if contains_id(&g.children, id) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    for n in nodes {
+        if let TreeNode::Group(g) = n {
+            if g.id == ancestor_id {
+                return contains_id(&g.children, needle_id);
+            }
+            if node_contains_descendant(&g.children, ancestor_id, needle_id) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn take_node(nodes: &mut Vec<TreeNode>, id: Uuid) -> Option<TreeNode> {
+    if let Some(pos) = nodes.iter().position(|n| n.id() == id) {
+        return Some(nodes.remove(pos));
+    }
+    for n in nodes.iter_mut() {
+        if let TreeNode::Group(g) = n {
+            if let Some(found) = take_node(&mut g.children, id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn insert_relative(
+    nodes: &mut Vec<TreeNode>,
+    target_id: Uuid,
+    node: TreeNode,
+    after: bool,
+) -> std::result::Result<(), TreeNode> {
+    if let Some(pos) = nodes.iter().position(|n| n.id() == target_id) {
+        let idx = if after { pos + 1 } else { pos };
+        nodes.insert(idx, node);
+        return Ok(());
+    }
+    let mut pending = node;
+    for n in nodes.iter_mut() {
+        if let TreeNode::Group(g) = n {
+            match insert_relative(&mut g.children, target_id, pending, after) {
+                Ok(()) => return Ok(()),
+                Err(returned) => pending = returned,
+            }
+        }
+    }
+    Err(pending)
+}
+
+fn insert_into_group(
+    nodes: &mut Vec<TreeNode>,
+    group_id: Uuid,
+    node: TreeNode,
+) -> std::result::Result<(), TreeNode> {
+    let mut pending = node;
+    for n in nodes.iter_mut() {
+        if let TreeNode::Group(g) = n {
+            if g.id == group_id {
+                g.children.push(pending);
+                g.expanded = true;
+                return Ok(());
+            }
+            match insert_into_group(&mut g.children, group_id, pending) {
+                Ok(()) => return Ok(()),
+                Err(returned) => pending = returned,
+            }
+        }
+    }
+    Err(pending)
 }
 
 fn find_host_with_ancestors<'a>(
@@ -686,5 +875,44 @@ mod tests {
         assert_eq!(t.username, "admin");
         assert_eq!(t.hostname, "192.168.1.50");
         assert_eq!(t.port, 2200);
+    }
+
+    #[test]
+    fn sorts_alphabetically_by_default_and_supports_custom_reorder() {
+        let mut ws = Workspace::default();
+        let h_zeta = HostNode::new("zeta", "10.0.0.3");
+        let h_alpha = HostNode::new("Alpha", "10.0.0.1");
+        let h_mid = HostNode::new("mid", "10.0.0.2");
+        let g_prod = GroupNode::new("Prod");
+        let zeta_id = h_zeta.id;
+        let alpha_id = h_alpha.id;
+        let prod_id = g_prod.id;
+
+        ws.add_node(None, TreeNode::Host(h_zeta));
+        ws.add_node(None, TreeNode::Host(h_alpha));
+        ws.add_node(None, TreeNode::Host(h_mid));
+        ws.add_node(None, TreeNode::Group(g_prod));
+
+        // Default alphabetical: groups first, then hosts case-insensitively
+        let names: Vec<&str> = ws.nodes.iter().map(|n| n.name()).collect();
+        assert_eq!(names, vec!["Prod", "Alpha", "mid", "zeta"]);
+        assert!(!ws.custom_order);
+
+        // Drag zeta before Alpha -> flips to custom_order
+        assert!(ws.move_node(zeta_id, MoveTarget::Before(alpha_id)));
+        assert!(ws.custom_order);
+        let names: Vec<&str> = ws.nodes.iter().map(|n| n.name()).collect();
+        assert_eq!(names, vec!["Prod", "zeta", "Alpha", "mid"]);
+
+        // Drag Alpha inside Prod group
+        assert!(ws.move_node(alpha_id, MoveTarget::InsideGroup(prod_id)));
+        let root_names: Vec<&str> = ws.nodes.iter().map(|n| n.name()).collect();
+        assert_eq!(root_names, vec!["Prod", "zeta", "mid"]);
+        let prod = ws.find_group_mut(prod_id).unwrap();
+        assert_eq!(prod.children.len(), 1);
+        assert_eq!(prod.children[0].id(), alpha_id);
+
+        // Cannot move Prod into its own descendant
+        assert!(!ws.move_node(prod_id, MoveTarget::Before(alpha_id)));
     }
 }

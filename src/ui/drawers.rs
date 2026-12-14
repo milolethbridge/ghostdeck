@@ -40,7 +40,7 @@ pub fn show_sftp_drawer(ui: &mut Ui, session: &Arc<SessionHandle>, state: &mut D
             st.sftp.connected,
             st.sftp.loading,
             st.sftp.current_dir.clone(),
-            st.sftp.entries.clone(),
+            Arc::clone(&st.sftp.entries),
             st.sftp.status_message.clone(),
             st.sftp.error_message.clone(),
         )
@@ -149,7 +149,7 @@ pub fn show_sftp_drawer(ui: &mut Ui, session: &Arc<SessionHandle>, state: &mut D
     }
 
     ScrollArea::vertical().id_salt("sftp_file_list").show(ui, |ui| {
-        for entry in &entries {
+        for entry in entries.iter() {
             let row_resp = egui::Frame::new()
                 .corner_radius(4)
                 .inner_margin(egui::Margin::symmetric(4, 2))

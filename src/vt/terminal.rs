@@ -1,9 +1,10 @@
 //! Safe, ergonomic Rust wrapper around `libghostty-vt`.
 
-use std::ffi::{c_char, c_int, c_void};
+use std::collections::HashMap;
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::mem::size_of;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::ffi::*;
 
@@ -55,10 +56,85 @@ pub struct ScrollbarSnapshot {
     pub len: u64,
 }
 
+/// Compact inline UTF-8 cell text: zero heap allocations for empty cells, ASCII,
+/// and UTF-8 grapheme clusters up to 7 bytes (16 bytes total with Box<str> niche).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CellText {
+    Inline { buf: [u8; 7], len: u8 },
+    Heap(Box<str>),
+}
+
+impl CellText {
+    pub const EMPTY: Self = Self::Inline {
+        buf: [0; 7],
+        len: 0,
+    };
+
+    pub fn from_utf8_bytes(bytes: &[u8]) -> Self {
+        if bytes.is_empty() {
+            return Self::EMPTY;
+        }
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            return Self::from_str_slice(s);
+        }
+        let lossy = String::from_utf8_lossy(bytes);
+        Self::from_str_slice(&lossy)
+    }
+
+    fn from_str_slice(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        if bytes.len() <= 7 {
+            let mut buf = [0u8; 7];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                buf,
+                len: bytes.len() as u8,
+            }
+        } else {
+            Self::Heap(s.into())
+        }
+    }
+
+    #[inline]
+    pub fn from_char(ch: char) -> Self {
+        let mut buf = [0u8; 7];
+        let len = ch.encode_utf8(&mut buf).len() as u8;
+        Self::Inline { buf, len }
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { buf, len } => {
+                // SAFETY: `buf[..len]` is always populated from valid UTF-8 `&str`.
+                unsafe { std::str::from_utf8_unchecked(&buf[..*len as usize]) }
+            }
+            Self::Heap(s) => s,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Inline { len, .. } => *len == 0,
+            Self::Heap(s) => s.is_empty(),
+        }
+    }
+}
+
+impl std::ops::Deref for CellText {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct CellSnapshot {
-    pub text: String,
+    pub text: CellText,
     pub fg: Rgb,
     pub bg: Option<Rgb>,
     pub bold: bool,
@@ -71,8 +147,11 @@ pub struct CellSnapshot {
     pub spacer: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct RowSnapshot {
+    /// Monotonic generation bumped whenever this row's cells are rebuilt.
+    pub generation: u64,
     pub cells: Vec<CellSnapshot>,
 }
 
@@ -86,8 +165,51 @@ pub struct TerminalSnapshot {
     pub cursor: CursorSnapshot,
     pub scrollbar: ScrollbarSnapshot,
     pub title: String,
-    pub grid: Vec<RowSnapshot>,
+    pub grid: Vec<Arc<RowSnapshot>>,
 }
+
+/// Lightweight viewport metadata returned by the direct zero-alloc GPU render pass.
+#[derive(Clone, Debug)]
+pub struct RenderFrameMeta {
+    pub cols: u16,
+    pub rows: u16,
+    pub default_fg: Rgb,
+    pub default_bg: Rgb,
+    pub cursor: CursorSnapshot,
+    pub scrollbar: ScrollbarSnapshot,
+}
+
+/// Compact cell content yielded directly by `GhosttyTerm::sync_gpu_rows` with zero heap allocs.
+#[derive(Clone, Copy)]
+pub enum DirectCellText<'a> {
+    Empty,
+    Char(char),
+    Grapheme(&'a str),
+}
+
+/// Zero-overhead monomorphized sink for streaming packed `GhosttyCell` rows directly into GPU buffers.
+pub trait GpuRowSink {
+    fn begin_frame(&mut self, cols: usize, rows: usize, default_bg: Rgb, full_dirty: bool);
+    fn begin_row(&mut self, row_idx: usize);
+    fn blank_cell(&mut self, row_idx: usize, col_idx: usize);
+    fn cell(
+        &mut self,
+        row_idx: usize,
+        col_idx: usize,
+        fg: Rgb,
+        bg: Option<Rgb>,
+        text: DirectCellText<'_>,
+        attrs: u8,
+    );
+}
+/// Bitflags for `DirectCell` visual attributes (matches GPU packing without booleans).
+pub const CELL_ATTR_BOLD: u8 = 1 << 0;
+pub const CELL_ATTR_FAINT: u8 = 1 << 1;
+pub const CELL_ATTR_UNDERLINE: u8 = 1 << 2;
+pub const CELL_ATTR_STRIKETHROUGH: u8 = 1 << 3;
+pub const CELL_ATTR_INVERSE: u8 = 1 << 4;
+pub const CELL_ATTR_WIDE: u8 = 1 << 5;
+pub const CELL_ATTR_SPACER: u8 = 1 << 6;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TerminalMods {
@@ -230,6 +352,180 @@ extern "C" fn on_title_changed(terminal: GhosttyTerminal, userdata: *mut c_void)
     }
 }
 
+/// Bitfield descriptor for `GhosttyCell` parsed once from `ghostty_type_json()`.
+#[derive(Clone, Copy, Debug)]
+struct BitField {
+    lsb: u32,
+    mask: u64,
+}
+
+impl BitField {
+    #[inline]
+    const fn new(lsb: u32, width: u32) -> Self {
+        Self {
+            lsb,
+            mask: if width >= 64 { u64::MAX } else { (1u64 << width) - 1 },
+        }
+    }
+
+    #[inline]
+    const fn extract(self, raw: u64) -> u64 {
+        (raw >> self.lsb) & self.mask
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CellBitLayout {
+    content_tag: BitField,
+    content_lsb: u32,
+    codepoint: BitField,
+    palette_idx: BitField,
+    rgb_r: BitField,
+    rgb_g: BitField,
+    rgb_b: BitField,
+    style_id: BitField,
+    wide: BitField,
+}
+
+fn find_json_field_lsb_width(scope: &str, key: &str) -> Option<(u32, u32)> {
+    let needle = format!("\"{key}\":{{");
+    let start = scope.find(&needle)? + needle.len();
+    let tail = &scope[start..];
+    let lsb_pos = tail.find("\"lsb\":")? + 6;
+    let lsb_str: String = tail[lsb_pos..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let width_pos = tail.find("\"width\":")? + 8;
+    let width_str: String = tail[width_pos..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    Some((lsb_str.parse().ok()?, width_str.parse().ok()?))
+}
+
+fn cell_bit_layout() -> &'static CellBitLayout {
+    static LAYOUT: OnceLock<CellBitLayout> = OnceLock::new();
+    LAYOUT.get_or_init(|| {
+        let json = unsafe {
+            let ptr = ghostty_type_json();
+            if ptr.is_null() {
+                ""
+            } else {
+                CStr::from_ptr(ptr).to_str().unwrap_or("")
+            }
+        };
+
+        let parsed = (|| -> Option<CellBitLayout> {
+            let cell_start = json.find("\"GhosttyCell\":{")?;
+            let cell_slice = &json[cell_start..(cell_start + 1600).min(json.len())];
+            let (ct_lsb, ct_w) = find_json_field_lsb_width(cell_slice, "content_tag")?;
+            let (c_lsb, _) = find_json_field_lsb_width(cell_slice, "content")?;
+            let (cp_lsb, cp_w) = find_json_field_lsb_width(cell_slice, "codepoint")?;
+            let (pal_lsb, pal_w) = find_json_field_lsb_width(cell_slice, "index")?;
+            let rgb_slice = &cell_slice[cell_slice.find("\"BG_COLOR_RGB\":{")?..];
+            let (r_lsb, r_w) = find_json_field_lsb_width(rgb_slice, "r")?;
+            let (g_lsb, g_w) = find_json_field_lsb_width(rgb_slice, "g")?;
+            let (b_lsb, b_w) = find_json_field_lsb_width(rgb_slice, "b")?;
+            let (sid_lsb, sid_w) = find_json_field_lsb_width(cell_slice, "style_id")?;
+            let (wide_lsb, wide_w) = find_json_field_lsb_width(cell_slice, "wide")?;
+            Some(CellBitLayout {
+                content_tag: BitField::new(ct_lsb, ct_w),
+                content_lsb: c_lsb,
+                codepoint: BitField::new(cp_lsb, cp_w),
+                palette_idx: BitField::new(pal_lsb, pal_w),
+                rgb_r: BitField::new(r_lsb, r_w),
+                rgb_g: BitField::new(g_lsb, g_w),
+                rgb_b: BitField::new(b_lsb, b_w),
+                style_id: BitField::new(sid_lsb, sid_w),
+                wide: BitField::new(wide_lsb, wide_w),
+            })
+        })();
+
+        parsed.expect("failed parsing GhosttyCell packed layout from ghostty_type_json()")
+    })
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedStyle {
+    fg: Rgb,
+    bg: Option<Rgb>,
+    bold: bool,
+    italic: bool,
+    faint: bool,
+    underline: bool,
+    strikethrough: bool,
+    inverse: bool,
+}
+
+impl ResolvedStyle {
+    #[inline]
+    fn from_ghostty(style: GhosttyStyle, default_fg: Rgb, palette: &[GhosttyColorRgb; 256]) -> Self {
+        let fg = match style.fg_color.tag {
+            GHOSTTY_STYLE_COLOR_PALETTE => Rgb::from(palette[style.fg_color.value[0] as usize]),
+            GHOSTTY_STYLE_COLOR_RGB => Rgb::new(
+                style.fg_color.value[0],
+                style.fg_color.value[1],
+                style.fg_color.value[2],
+            ),
+            _ => default_fg,
+        };
+        let bg = match style.bg_color.tag {
+            GHOSTTY_STYLE_COLOR_PALETTE => Some(Rgb::from(palette[style.bg_color.value[0] as usize])),
+            GHOSTTY_STYLE_COLOR_RGB => Some(Rgb::new(
+                style.bg_color.value[0],
+                style.bg_color.value[1],
+                style.bg_color.value[2],
+            )),
+            _ => None,
+        };
+        let flags = style.flags;
+        Self {
+            fg,
+            bg,
+            bold: (flags & GHOSTTY_STYLE_FLAG_BOLD) != 0,
+            italic: (flags & GHOSTTY_STYLE_FLAG_ITALIC) != 0,
+            faint: (flags & GHOSTTY_STYLE_FLAG_FAINT) != 0,
+            underline: ((flags & GHOSTTY_STYLE_UNDERLINE_MASK) >> GHOSTTY_STYLE_UNDERLINE_SHIFT)
+                != 0,
+            strikethrough: (flags & GHOSTTY_STYLE_FLAG_STRIKETHROUGH) != 0,
+            inverse: (flags & GHOSTTY_STYLE_FLAG_INVERSE) != 0,
+        }
+    }
+}
+
+struct StyleCache {
+    fast: [Option<ResolvedStyle>; 256],
+    overflow: HashMap<u16, ResolvedStyle>,
+}
+
+impl StyleCache {
+    fn new() -> Self {
+        Self {
+            fast: [None; 256],
+            overflow: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: u16) -> Option<ResolvedStyle> {
+        if (id as usize) < 256 {
+            self.fast[id as usize]
+        } else {
+            self.overflow.get(&id).copied()
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, id: u16, style: ResolvedStyle) {
+        if (id as usize) < 256 {
+            self.fast[id as usize] = Some(style);
+        } else {
+            self.overflow.insert(id, style);
+        }
+    }
+}
+
 /// Safe wrapper over a `libghostty-vt` terminal, its render state, and key encoder.
 pub struct GhosttyTerm {
     terminal: GhosttyTerminal,
@@ -245,7 +541,10 @@ pub struct GhosttyTerm {
     default_bg: Rgb,
     default_cursor: Rgb,
     dirty: bool,
+    gpu_dirty: bool,
+    next_row_gen: u64,
     cached_snapshot: Option<Arc<TerminalSnapshot>>,
+    cached_meta: Option<RenderFrameMeta>,
 }
 
 // libghostty-vt handles are single-threaded per instance, and GhosttyTerm is always guarded by Mutex.
@@ -330,8 +629,8 @@ impl GhosttyTerm {
                 on_title_changed as *const c_void,
             );
 
-            // 16 MiB scrollback per terminal
-            let max_scrollback: usize = 16 * 1024 * 1024;
+            // 4 MiB scrollback per terminal (~20k-40k lines while keeping multi-tab RAM lean)
+            let max_scrollback: usize = 4 * 1024 * 1024;
             ghostty_terminal_set(
                 terminal,
                 GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
@@ -434,7 +733,10 @@ impl GhosttyTerm {
             default_bg,
             default_cursor,
             dirty: true,
+            gpu_dirty: true,
+            next_row_gen: 1,
             cached_snapshot: None,
+            cached_meta: None,
         })
     }
 
@@ -455,6 +757,7 @@ impl GhosttyTerm {
             ghostty_terminal_vt_write(self.terminal, bytes.as_ptr(), bytes.len());
         }
         self.dirty = true;
+        self.gpu_dirty = true;
         std::mem::take(&mut self.callbacks.pty_replies)
     }
 
@@ -477,6 +780,7 @@ impl GhosttyTerm {
         self.cols = cols;
         self.rows = rows;
         self.dirty = true;
+        self.gpu_dirty = true;
         true
     }
 
@@ -489,6 +793,7 @@ impl GhosttyTerm {
             let _ = ghostty_terminal_scroll_viewport(self.terminal, behavior);
         }
         self.dirty = true;
+        self.gpu_dirty = true;
     }
 
     pub fn scroll_to_bottom(&mut self) {
@@ -500,6 +805,7 @@ impl GhosttyTerm {
             let _ = ghostty_terminal_scroll_viewport(self.terminal, behavior);
         }
         self.dirty = true;
+        self.gpu_dirty = true;
     }
 
     pub fn is_bracketed_paste_enabled(&self) -> bool {
@@ -614,23 +920,25 @@ impl GhosttyTerm {
         &self.callbacks.title
     }
 
-    /// Return a fresh or cached snapshot of the rendered terminal viewport (O(1) Arc clone when clean).
-    pub fn snapshot(&mut self) -> Arc<TerminalSnapshot> {
-        if !self.dirty {
-            if let Some(ref cached) = self.cached_snapshot {
-                return Arc::clone(cached);
+    /// Single-pass direct VT → GPU cell synchronization with ZERO intermediate `CellSnapshot`
+    /// allocations, ZERO `CellText` round-trips, and 0 FFI calls on idle frames.
+    pub fn sync_gpu_rows<S: GpuRowSink>(&mut self, force_full: bool, sink: &mut S) -> RenderFrameMeta {
+        if !self.gpu_dirty && !force_full {
+            if let Some(ref meta) = self.cached_meta {
+                return meta.clone();
             }
         }
 
-        let snap = Arc::new(self.build_snapshot());
-        self.dirty = false;
-        self.cached_snapshot = Some(Arc::clone(&snap));
-        snap
-    }
-
-    fn build_snapshot(&mut self) -> TerminalSnapshot {
+        let layout = cell_bit_layout();
         unsafe {
             let _ = ghostty_render_state_update(self.render_state, self.terminal);
+
+            let mut dirty_state: c_int = GHOSTTY_RENDER_STATE_DIRTY_FULL;
+            let _ = ghostty_render_state_get(
+                self.render_state,
+                GHOSTTY_RENDER_STATE_DATA_DIRTY,
+                &mut dirty_state as *mut _ as *mut c_void,
+            );
 
             let mut cols: u16 = self.cols;
             let mut rows: u16 = self.rows;
@@ -658,6 +966,9 @@ impl GhosttyTerm {
                 GHOSTTY_RENDER_STATE_DATA_COLORS,
                 &mut colors as *mut _ as *mut c_void,
             ) == GHOSTTY_SUCCESS;
+            if !colors_ok {
+                ghostty_color_palette_default(colors.palette.as_mut_ptr());
+            }
 
             let default_bg = if colors_ok {
                 Rgb::from(colors.background)
@@ -705,114 +1016,655 @@ impl GhosttyTerm {
                 &mut scrollbar_raw as *mut _ as *mut c_void,
             );
 
-            let mut grid = Vec::with_capacity(rows as usize);
-            if ghostty_render_state_get(
-                self.render_state,
-                GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
-                &mut self.row_iter as *mut _ as *mut c_void,
-            ) == GHOSTTY_SUCCESS
+            let prev_matches = self.cached_meta.as_ref().is_some_and(|m| {
+                m.cols == cols
+                    && m.rows == rows
+                    && m.default_fg == default_fg
+                    && m.default_bg == default_bg
+            });
+            let full_dirty =
+                force_full || !prev_matches || dirty_state == GHOSTTY_RENDER_STATE_DIRTY_FULL;
+
+            sink.begin_frame(cols as usize, rows as usize, default_bg, full_dirty);
+
+            let needs_rows = full_dirty || dirty_state != GHOSTTY_RENDER_STATE_DIRTY_FALSE;
+            if needs_rows
+                && ghostty_render_state_get(
+                    self.render_state,
+                    GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                    &mut self.row_iter as *mut _ as *mut c_void,
+                ) == GHOSTTY_SUCCESS
             {
+                let mut style_cache = StyleCache::new();
                 let mut utf8_buf = [0u8; 64];
-                while ghostty_render_state_row_iterator_next(self.row_iter) {
-                    let mut row_cells_vec = Vec::with_capacity(cols as usize);
-                    if ghostty_render_state_row_get(
-                        self.row_iter,
-                        GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
-                        &mut self.row_cells as *mut _ as *mut c_void,
+
+                let mut stream_row = |row_iter: GhosttyRenderStateRowIterator,
+                                      row_cells: &mut GhosttyRenderStateRowCells,
+                                      row_idx: usize| {
+                    sink.begin_row(row_idx);
+
+                    let mut cells_view = GhosttyCellsView::default();
+                    let has_raw = ghostty_render_state_row_get(
+                        row_iter,
+                        GHOSTTY_RENDER_STATE_ROW_DATA_CELLS_RAW,
+                        &mut cells_view as *mut _ as *mut c_void,
                     ) == GHOSTTY_SUCCESS
-                    {
-                        while ghostty_render_state_row_cells_next(self.row_cells) {
-                            let mut raw_cell: GhosttyCell = 0;
-                            let _ = ghostty_render_state_row_cells_get(
-                                self.row_cells,
-                                GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
-                                &mut raw_cell as *mut _ as *mut c_void,
-                            );
+                        && !cells_view.ptr.is_null();
 
-                            let mut wide_kind: c_int = GHOSTTY_CELL_WIDE_NARROW;
-                            let _ = ghostty_cell_get(
-                                raw_cell,
-                                GHOSTTY_CELL_DATA_WIDE,
-                                &mut wide_kind as *mut _ as *mut c_void,
-                            );
-                            let spacer = wide_kind == GHOSTTY_CELL_WIDE_SPACER_TAIL
-                                || wide_kind == GHOSTTY_CELL_WIDE_SPACER_HEAD;
-                            let wide = wide_kind == GHOSTTY_CELL_WIDE_WIDE;
+                    let raw_slice: &[GhosttyCell] = if has_raw {
+                        std::slice::from_raw_parts(cells_view.ptr, cells_view.len)
+                    } else {
+                        &[]
+                    };
 
-                            let mut style = GhosttyStyle::default();
-                            let _ = ghostty_render_state_row_cells_get(
-                                self.row_cells,
-                                GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
-                                &mut style as *mut _ as *mut c_void,
-                            );
+                    let mut row_cells_loaded = false;
+                    let limit = raw_slice.len().min(cols as usize);
 
-                            let mut fg_raw = GhosttyColorRgb::default();
-                            let fg = if ghostty_render_state_row_cells_get(
-                                self.row_cells,
-                                GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
-                                &mut fg_raw as *mut _ as *mut c_void,
-                            ) == GHOSTTY_SUCCESS
-                            {
-                                Rgb::from(fg_raw)
+                    for (col_idx, &raw) in raw_slice[..limit].iter().enumerate() {
+                        if raw == 0 {
+                            sink.blank_cell(row_idx, col_idx);
+                            continue;
+                        }
+
+                        let wide_kind = layout.wide.extract(raw) as c_int;
+                        let spacer = wide_kind == GHOSTTY_CELL_WIDE_SPACER_TAIL
+                            || wide_kind == GHOSTTY_CELL_WIDE_SPACER_HEAD;
+                        if spacer {
+                            sink.cell(
+                                row_idx,
+                                col_idx,
+                                default_fg,
+                                None,
+                                DirectCellText::Empty,
+                                CELL_ATTR_SPACER,
+                            );
+                            continue;
+                        }
+
+                        let mut attrs = if wide_kind == GHOSTTY_CELL_WIDE_WIDE {
+                            CELL_ATTR_WIDE
+                        } else {
+                            0u8
+                        };
+
+                        let style_id = layout.style_id.extract(raw) as u16;
+                        let (fg, mut bg) = if style_id == 0 {
+                            (default_fg, None)
+                        } else {
+                            let rs = if let Some(cached) = style_cache.get(style_id) {
+                                Some(cached)
                             } else {
-                                default_fg
+                                if !row_cells_loaded {
+                                    row_cells_loaded = ghostty_render_state_row_get(
+                                        row_iter,
+                                        GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                                        row_cells as *mut _ as *mut c_void,
+                                    ) == GHOSTTY_SUCCESS;
+                                }
+                                if row_cells_loaded
+                                    && ghostty_render_state_row_cells_select(
+                                        *row_cells,
+                                        col_idx as u16,
+                                    ) == GHOSTTY_SUCCESS
+                                {
+                                    let mut st = GhosttyStyle::default();
+                                    let _ = ghostty_render_state_row_cells_get(
+                                        *row_cells,
+                                        GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
+                                        &mut st as *mut _ as *mut c_void,
+                                    );
+                                    let resolved =
+                                        ResolvedStyle::from_ghostty(st, default_fg, &colors.palette);
+                                    style_cache.insert(style_id, resolved);
+                                    Some(resolved)
+                                } else {
+                                    None
+                                }
                             };
-
-                            let mut bg_raw = GhosttyColorRgb::default();
-                            let bg = if ghostty_render_state_row_cells_get(
-                                self.row_cells,
-                                GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
-                                &mut bg_raw as *mut _ as *mut c_void,
-                            ) == GHOSTTY_SUCCESS
-                            {
-                                Some(Rgb::from(bg_raw))
+                            if let Some(s) = rs {
+                                if s.bold {
+                                    attrs |= CELL_ATTR_BOLD;
+                                }
+                                if s.faint {
+                                    attrs |= CELL_ATTR_FAINT;
+                                }
+                                if s.underline {
+                                    attrs |= CELL_ATTR_UNDERLINE;
+                                }
+                                if s.strikethrough {
+                                    attrs |= CELL_ATTR_STRIKETHROUGH;
+                                }
+                                if s.inverse {
+                                    attrs |= CELL_ATTR_INVERSE;
+                                }
+                                (s.fg, s.bg)
                             } else {
-                                None
-                            };
+                                (default_fg, None)
+                            }
+                        };
 
+                        let content_tag = layout.content_tag.extract(raw) as u32;
+                        let content_bits = raw >> layout.content_lsb;
+
+                        match content_tag {
+                            GHOSTTY_CELL_CONTENT_CODEPOINT => {
+                                let cp = layout.codepoint.extract(content_bits) as u32;
+                                let text = if cp == 0 || cp == b' ' as u32 {
+                                    DirectCellText::Empty
+                                } else if let Some(ch) = char::from_u32(cp) {
+                                    DirectCellText::Char(ch)
+                                } else {
+                                    DirectCellText::Empty
+                                };
+                                sink.cell(row_idx, col_idx, fg, bg, text, attrs);
+                            }
+                            GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE => {
+                                let idx = layout.palette_idx.extract(content_bits) as usize;
+                                bg = Some(Rgb::from(colors.palette[idx]));
+                                sink.cell(row_idx, col_idx, fg, bg, DirectCellText::Empty, attrs);
+                            }
+                            GHOSTTY_CELL_CONTENT_BG_COLOR_RGB => {
+                                let r = layout.rgb_r.extract(content_bits) as u8;
+                                let g = layout.rgb_g.extract(content_bits) as u8;
+                                let b = layout.rgb_b.extract(content_bits) as u8;
+                                bg = Some(Rgb::new(r, g, b));
+                                sink.cell(row_idx, col_idx, fg, bg, DirectCellText::Empty, attrs);
+                            }
+                            GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME => {
+                                if !row_cells_loaded {
+                                    row_cells_loaded = ghostty_render_state_row_get(
+                                        row_iter,
+                                        GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                                        row_cells as *mut _ as *mut c_void,
+                                    ) == GHOSTTY_SUCCESS;
+                                }
+                                let mut emitted = false;
+                                if row_cells_loaded
+                                    && ghostty_render_state_row_cells_select(
+                                        *row_cells,
+                                        col_idx as u16,
+                                    ) == GHOSTTY_SUCCESS
+                                {
+                                    let mut buf = GhosttyBuffer {
+                                        ptr: utf8_buf.as_mut_ptr(),
+                                        cap: utf8_buf.len(),
+                                        len: 0,
+                                    };
+                                    let res = ghostty_render_state_row_cells_get(
+                                        *row_cells,
+                                        GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
+                                        &mut buf as *mut _ as *mut c_void,
+                                    );
+                                    if res == GHOSTTY_SUCCESS && buf.len > 0 {
+                                        if let Ok(s) = std::str::from_utf8(&utf8_buf[..buf.len]) {
+                                            sink.cell(
+                                                row_idx,
+                                                col_idx,
+                                                fg,
+                                                bg,
+                                                DirectCellText::Grapheme(s),
+                                                attrs,
+                                            );
+                                            emitted = true;
+                                        }
+                                    }
+                                }
+                                if !emitted {
+                                    let cp = layout.codepoint.extract(content_bits) as u32;
+                                    let text = char::from_u32(cp)
+                                        .map(DirectCellText::Char)
+                                        .unwrap_or(DirectCellText::Empty);
+                                    sink.cell(row_idx, col_idx, fg, bg, text, attrs);
+                                }
+                            }
+                            _ => {
+                                sink.cell(row_idx, col_idx, fg, bg, DirectCellText::Empty, attrs);
+                            }
+                        }
+                    }
+
+                    for col_idx in limit..(cols as usize) {
+                        sink.blank_cell(row_idx, col_idx);
+                    }
+                };
+
+                if full_dirty {
+                    let mut row_idx = 0usize;
+                    while ghostty_render_state_row_iterator_next(self.row_iter) {
+                        if row_idx < rows as usize {
+                            stream_row(self.row_iter, &mut self.row_cells, row_idx);
+                        }
+                        row_idx += 1;
+                    }
+                } else {
+                    let mut y: u16 = 0;
+                    while ghostty_render_state_row_iterator_next_dirty(self.row_iter, &mut y) {
+                        let row_idx = y as usize;
+                        if row_idx < rows as usize {
+                            stream_row(self.row_iter, &mut self.row_cells, row_idx);
+                        }
+                    }
+                }
+            }
+
+            let _ = ghostty_render_state_clean(self.render_state);
+
+            let meta = RenderFrameMeta {
+                cols,
+                rows,
+                default_fg,
+                default_bg,
+                cursor: CursorSnapshot {
+                    visible: cursor_raw.visible,
+                    in_viewport: cursor_raw.viewport_has_value,
+                    x: cursor_raw.viewport_x,
+                    y: cursor_raw.viewport_y,
+                    shape,
+                    color: cursor_color,
+                },
+                scrollbar: ScrollbarSnapshot {
+                    total: scrollbar_raw.total,
+                    offset: scrollbar_raw.offset,
+                    len: scrollbar_raw.len,
+                },
+            };
+            self.gpu_dirty = false;
+            self.cached_meta = Some(meta.clone());
+            meta
+        }
+    }
+
+    /// Return a fresh or cached snapshot of the rendered terminal viewport (used for copy & tests).
+    pub fn snapshot(&mut self) -> Arc<TerminalSnapshot> {
+        if !self.dirty {
+            if let Some(ref cached) = self.cached_snapshot {
+                return Arc::clone(cached);
+            }
+        }
+
+        let snap = Arc::new(self.build_snapshot());
+        self.dirty = false;
+        self.cached_snapshot = Some(Arc::clone(&snap));
+        snap
+    }
+
+    #[inline]
+    fn alloc_row_gen(&mut self) -> u64 {
+        let g = self.next_row_gen;
+        self.next_row_gen = self.next_row_gen.wrapping_add(1).max(1);
+        g
+    }
+
+    /// Decode the current row of `self.row_iter` directly from packed `GhosttyCell` (`u64`) words.
+    /// Zero FFI calls for blank cells, normal single-codepoint cells, and cached style IDs.
+    unsafe fn decode_current_row(
+        &mut self,
+        layout: &CellBitLayout,
+        cols: usize,
+        default_fg: Rgb,
+        palette: &[GhosttyColorRgb; 256],
+        style_cache: &mut StyleCache,
+        utf8_buf: &mut [u8; 64],
+    ) -> RowSnapshot {
+        let mut cells_view = GhosttyCellsView::default();
+        let has_raw = unsafe {
+            ghostty_render_state_row_get(
+                self.row_iter,
+                GHOSTTY_RENDER_STATE_ROW_DATA_CELLS_RAW,
+                &mut cells_view as *mut _ as *mut c_void,
+            ) == GHOSTTY_SUCCESS
+                && !cells_view.ptr.is_null()
+        };
+
+        let raw_slice: &[GhosttyCell] = if has_raw {
+            unsafe { std::slice::from_raw_parts(cells_view.ptr, cells_view.len) }
+        } else {
+            &[]
+        };
+
+        let mut row_cells_loaded = false;
+        let mut row_cells_vec = Vec::with_capacity(raw_slice.len().max(cols));
+
+        for (col_idx, &raw) in raw_slice.iter().enumerate() {
+            // Ultra-fast blank cell path (60-80% of typical terminal cells): 1 branch, 0 FFI.
+            if raw == 0 {
+                row_cells_vec.push(CellSnapshot {
+                    text: CellText::EMPTY,
+                    fg: default_fg,
+                    bg: None,
+                    bold: false,
+                    italic: false,
+                    faint: false,
+                    underline: false,
+                    strikethrough: false,
+                    inverse: false,
+                    wide: false,
+                    spacer: false,
+                });
+                continue;
+            }
+
+            let wide_kind = layout.wide.extract(raw) as c_int;
+            let spacer = wide_kind == GHOSTTY_CELL_WIDE_SPACER_TAIL
+                || wide_kind == GHOSTTY_CELL_WIDE_SPACER_HEAD;
+            let wide = wide_kind == GHOSTTY_CELL_WIDE_WIDE;
+
+            let style_id = layout.style_id.extract(raw) as u16;
+            let resolved_style = if style_id == 0 {
+                None
+            } else if let Some(cached) = style_cache.get(style_id) {
+                Some(cached)
+            } else {
+                // Slow path: only hit once per unique style_id per snapshot (~5-20 times total).
+                if !row_cells_loaded {
+                    row_cells_loaded = unsafe {
+                        ghostty_render_state_row_get(
+                            self.row_iter,
+                            GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                            &mut self.row_cells as *mut _ as *mut c_void,
+                        ) == GHOSTTY_SUCCESS
+                    };
+                }
+                if row_cells_loaded
+                    && unsafe {
+                        ghostty_render_state_row_cells_select(self.row_cells, col_idx as u16)
+                            == GHOSTTY_SUCCESS
+                    }
+                {
+                    let mut st = GhosttyStyle::default();
+                    let _ = unsafe {
+                        ghostty_render_state_row_cells_get(
+                            self.row_cells,
+                            GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
+                            &mut st as *mut _ as *mut c_void,
+                        )
+                    };
+                    let rs = ResolvedStyle::from_ghostty(st, default_fg, palette);
+                    style_cache.insert(style_id, rs);
+                    Some(rs)
+                } else {
+                    None
+                }
+            };
+
+            let (fg, mut bg, bold, italic, faint, underline, strikethrough, inverse) =
+                if let Some(s) = resolved_style {
+                    (
+                        s.fg,
+                        s.bg,
+                        s.bold,
+                        s.italic,
+                        s.faint,
+                        s.underline,
+                        s.strikethrough,
+                        s.inverse,
+                    )
+                } else {
+                    (default_fg, None, false, false, false, false, false, false)
+                };
+
+            let content_tag = layout.content_tag.extract(raw) as u32;
+            let content_bits = raw >> layout.content_lsb;
+
+            let text = match content_tag {
+                GHOSTTY_CELL_CONTENT_CODEPOINT => {
+                    if spacer {
+                        CellText::EMPTY
+                    } else {
+                        let cp = layout.codepoint.extract(content_bits) as u32;
+                        if cp == 0 {
+                            CellText::EMPTY
+                        } else if let Some(ch) = char::from_u32(cp) {
+                            CellText::from_char(ch)
+                        } else {
+                            CellText::EMPTY
+                        }
+                    }
+                }
+                GHOSTTY_CELL_CONTENT_CODEPOINT_GRAPHEME => {
+                    if spacer {
+                        CellText::EMPTY
+                    } else {
+                        if !row_cells_loaded {
+                            row_cells_loaded = unsafe {
+                                ghostty_render_state_row_get(
+                                    self.row_iter,
+                                    GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                                    &mut self.row_cells as *mut _ as *mut c_void,
+                                ) == GHOSTTY_SUCCESS
+                            };
+                        }
+                        if row_cells_loaded
+                            && unsafe {
+                                ghostty_render_state_row_cells_select(
+                                    self.row_cells,
+                                    col_idx as u16,
+                                ) == GHOSTTY_SUCCESS
+                            }
+                        {
                             let mut buf = GhosttyBuffer {
                                 ptr: utf8_buf.as_mut_ptr(),
                                 cap: utf8_buf.len(),
                                 len: 0,
                             };
-                            let text = if !spacer {
-                                let res = ghostty_render_state_row_cells_get(
+                            let res = unsafe {
+                                ghostty_render_state_row_cells_get(
                                     self.row_cells,
                                     GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
                                     &mut buf as *mut _ as *mut c_void,
-                                );
-                                if res == GHOSTTY_SUCCESS && buf.len > 0 {
-                                    String::from_utf8_lossy(&utf8_buf[..buf.len]).into_owned()
-                                } else {
-                                    String::new()
-                                }
-                            } else {
-                                String::new()
+                                )
                             };
-
-                            let flags = style.flags;
-                            let underline = ((flags & GHOSTTY_STYLE_UNDERLINE_MASK)
-                                >> GHOSTTY_STYLE_UNDERLINE_SHIFT)
-                                != 0;
-
-                            row_cells_vec.push(CellSnapshot {
-                                text,
-                                fg,
-                                bg,
-                                bold: (flags & GHOSTTY_STYLE_FLAG_BOLD) != 0,
-                                italic: (flags & GHOSTTY_STYLE_FLAG_ITALIC) != 0,
-                                faint: (flags & GHOSTTY_STYLE_FLAG_FAINT) != 0,
-                                underline,
-                                strikethrough: (flags & GHOSTTY_STYLE_FLAG_STRIKETHROUGH) != 0,
-                                inverse: (flags & GHOSTTY_STYLE_FLAG_INVERSE) != 0,
-                                wide,
-                                spacer,
-                            });
+                            if res == GHOSTTY_SUCCESS && buf.len > 0 {
+                                CellText::from_utf8_bytes(&utf8_buf[..buf.len])
+                            } else {
+                                CellText::EMPTY
+                            }
+                        } else {
+                            let cp = layout.codepoint.extract(content_bits) as u32;
+                            char::from_u32(cp)
+                                .map(CellText::from_char)
+                                .unwrap_or(CellText::EMPTY)
                         }
                     }
-                    grid.push(RowSnapshot {
-                        cells: row_cells_vec,
-                    });
+                }
+                GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE => {
+                    let idx = layout.palette_idx.extract(content_bits) as usize;
+                    bg = Some(Rgb::from(palette[idx]));
+                    CellText::EMPTY
+                }
+                GHOSTTY_CELL_CONTENT_BG_COLOR_RGB => {
+                    let r = layout.rgb_r.extract(content_bits) as u8;
+                    let g = layout.rgb_g.extract(content_bits) as u8;
+                    let b = layout.rgb_b.extract(content_bits) as u8;
+                    bg = Some(Rgb::new(r, g, b));
+                    CellText::EMPTY
+                }
+                _ => CellText::EMPTY,
+            };
+
+            row_cells_vec.push(CellSnapshot {
+                text,
+                fg,
+                bg,
+                bold,
+                italic,
+                faint,
+                underline,
+                strikethrough,
+                inverse,
+                wide,
+                spacer,
+            });
+        }
+
+        RowSnapshot {
+            generation: self.alloc_row_gen(),
+            cells: row_cells_vec,
+        }
+    }
+
+    fn build_snapshot(&mut self) -> TerminalSnapshot {
+        let layout = cell_bit_layout();
+        unsafe {
+            let _ = ghostty_render_state_update(self.render_state, self.terminal);
+
+            let mut dirty_state: c_int = GHOSTTY_RENDER_STATE_DIRTY_FULL;
+            let _ = ghostty_render_state_get(
+                self.render_state,
+                GHOSTTY_RENDER_STATE_DATA_DIRTY,
+                &mut dirty_state as *mut _ as *mut c_void,
+            );
+
+            let mut cols: u16 = self.cols;
+            let mut rows: u16 = self.rows;
+            let _ = ghostty_render_state_get(
+                self.render_state,
+                GHOSTTY_RENDER_STATE_DATA_COLS,
+                &mut cols as *mut _ as *mut c_void,
+            );
+            let _ = ghostty_render_state_get(
+                self.render_state,
+                GHOSTTY_RENDER_STATE_DATA_ROWS,
+                &mut rows as *mut _ as *mut c_void,
+            );
+
+            let mut colors = GhosttyRenderStateColors {
+                size: size_of::<GhosttyRenderStateColors>(),
+                background: GhosttyColorRgb::default(),
+                foreground: GhosttyColorRgb::default(),
+                cursor: GhosttyColorRgb::default(),
+                cursor_has_value: false,
+                palette: [GhosttyColorRgb::default(); 256],
+            };
+            let colors_ok = ghostty_render_state_get(
+                self.render_state,
+                GHOSTTY_RENDER_STATE_DATA_COLORS,
+                &mut colors as *mut _ as *mut c_void,
+            ) == GHOSTTY_SUCCESS;
+
+            if !colors_ok {
+                ghostty_color_palette_default(colors.palette.as_mut_ptr());
+            }
+
+            let default_bg = if colors_ok {
+                Rgb::from(colors.background)
+            } else {
+                self.default_bg
+            };
+            let default_fg = if colors_ok {
+                Rgb::from(colors.foreground)
+            } else {
+                self.default_fg
+            };
+            let cursor_color = if colors_ok && colors.cursor_has_value {
+                Rgb::from(colors.cursor)
+            } else {
+                self.default_cursor
+            };
+
+            let mut cursor_raw = GhosttyRenderStateCursor {
+                size: size_of::<GhosttyRenderStateCursor>(),
+                viewport_has_value: false,
+                viewport_x: 0,
+                viewport_y: 0,
+                wide_tail: false,
+                visible: true,
+                blinking: false,
+                password_input: false,
+                visual_style: GHOSTTY_CURSOR_STYLE_BAR,
+            };
+            let _ = ghostty_render_state_get(
+                self.render_state,
+                GHOSTTY_RENDER_STATE_DATA_CURSOR,
+                &mut cursor_raw as *mut _ as *mut c_void,
+            );
+            let shape = match cursor_raw.visual_style {
+                GHOSTTY_CURSOR_STYLE_BLOCK => CursorShape::Block,
+                GHOSTTY_CURSOR_STYLE_UNDERLINE => CursorShape::Underline,
+                GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW => CursorShape::BlockHollow,
+                _ => CursorShape::Bar,
+            };
+
+            let mut scrollbar_raw = GhosttyTerminalScrollbar::default();
+            let _ = ghostty_terminal_get(
+                self.terminal,
+                GHOSTTY_TERMINAL_DATA_SCROLLBAR,
+                &mut scrollbar_raw as *mut _ as *mut c_void,
+            );
+
+            let prev_reusable = self
+                .cached_snapshot
+                .as_ref()
+                .filter(|prev| {
+                    dirty_state != GHOSTTY_RENDER_STATE_DIRTY_FULL
+                        && prev.cols == cols
+                        && prev.rows == rows
+                        && prev.default_fg == default_fg
+                        && prev.default_bg == default_bg
+                        && prev.grid.len() == rows as usize
+                })
+                .cloned();
+
+            let mut grid = if dirty_state == GHOSTTY_RENDER_STATE_DIRTY_FALSE {
+                if let Some(ref prev) = prev_reusable {
+                    prev.grid.clone()
+                } else {
+                    Vec::with_capacity(rows as usize)
+                }
+            } else if dirty_state == GHOSTTY_RENDER_STATE_DIRTY_PARTIAL {
+                if let Some(ref prev) = prev_reusable {
+                    let mut g = prev.grid.clone();
+                    if ghostty_render_state_get(
+                        self.render_state,
+                        GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                        &mut self.row_iter as *mut _ as *mut c_void,
+                    ) == GHOSTTY_SUCCESS
+                    {
+                        let mut style_cache = StyleCache::new();
+                        let mut utf8_buf = [0u8; 64];
+                        let mut y: u16 = 0;
+                        while ghostty_render_state_row_iterator_next_dirty(self.row_iter, &mut y) {
+                            let idx = y as usize;
+                            if idx < g.len() {
+                                let row_snap = self.decode_current_row(
+                                    layout,
+                                    cols as usize,
+                                    default_fg,
+                                    &colors.palette,
+                                    &mut style_cache,
+                                    &mut utf8_buf,
+                                );
+                                g[idx] = Arc::new(row_snap);
+                            }
+                        }
+                    }
+                    g
+                } else {
+                    Vec::with_capacity(rows as usize)
+                }
+            } else {
+                Vec::with_capacity(rows as usize)
+            };
+
+            if grid.is_empty()
+                && ghostty_render_state_get(
+                    self.render_state,
+                    GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                    &mut self.row_iter as *mut _ as *mut c_void,
+                ) == GHOSTTY_SUCCESS
+            {
+                let mut style_cache = StyleCache::new();
+                let mut utf8_buf = [0u8; 64];
+                while ghostty_render_state_row_iterator_next(self.row_iter) {
+                    let row_snap = self.decode_current_row(
+                        layout,
+                        cols as usize,
+                        default_fg,
+                        &colors.palette,
+                        &mut style_cache,
+                        &mut utf8_buf,
+                    );
+                    grid.push(Arc::new(row_snap));
                 }
             }
 
@@ -915,5 +1767,67 @@ mod tests {
         let mut term = GhosttyTerm::new(80, 24).unwrap();
         term.write(b"\x1b]2;prod-web-01\x07");
         assert_eq!(term.title(), "prod-web-01");
+    }
+
+    #[test]
+    fn partial_snapshot_reuses_clean_rows_and_inlines_cell_text() {
+        assert_eq!(std::mem::size_of::<CellText>(), 16);
+        assert!(matches!(
+            CellText::from_utf8_bytes(b"A"),
+            CellText::Inline { len: 1, .. }
+        ));
+        assert!(matches!(
+            CellText::from_utf8_bytes("🦀".as_bytes()),
+            CellText::Inline { len: 4, .. }
+        ));
+
+        let mut term = GhosttyTerm::new(80, 24).unwrap();
+        term.write(b"line0\r\nline1\r\nline2");
+        let snap1 = term.snapshot();
+
+        // Modify only row 2 via cursor addressing (1-based row 3, col 1)
+        term.write(b"\x1b[3;1Hupdated");
+        let snap2 = term.snapshot();
+
+        // Clean rows (0, 1, 5) are reused via Arc::clone with identical generation
+        assert!(Arc::ptr_eq(&snap1.grid[0], &snap2.grid[0]));
+        assert!(Arc::ptr_eq(&snap1.grid[1], &snap2.grid[1]));
+        assert!(Arc::ptr_eq(&snap1.grid[5], &snap2.grid[5]));
+        // Dirty row 2 was rebuilt with a fresh generation and updated text
+        assert!(!Arc::ptr_eq(&snap1.grid[2], &snap2.grid[2]));
+        assert_ne!(snap1.grid[2].generation, snap2.grid[2].generation);
+        let row2: String = snap2.grid[2]
+            .cells
+            .iter()
+            .take(7)
+            .map(|c| c.text.as_str())
+            .collect();
+        assert_eq!(row2, "updated");
+    }
+
+    #[test]
+    fn packed_cell_decoder_handles_styles_bce_wide_and_graphemes() {
+        let mut term = GhosttyTerm::new(80, 24).unwrap();
+        // Styled bold RGB fg + palette bg, BCE RGB erased cells, wide CJK, and combining grapheme
+        term.write(b"\x1b[1;38;2;255;128;64;44mHi\x1b[0m ");
+        term.write("中".as_bytes());
+        term.write("e\u{0301}".as_bytes());
+        term.write(b"\x1b[48;2;12;34;56m\x1b[K");
+
+        let snap = term.snapshot();
+        let row = &snap.grid[0].cells;
+        assert_eq!(row[0].text.as_str(), "H");
+        assert!(row[0].bold);
+        assert_eq!(row[0].fg, Rgb::new(255, 128, 64));
+        assert_eq!(row[0].bg, Some(Rgb::new(0x60, 0xA5, 0xFA))); // ANSI palette 4 blue
+        assert_eq!(row[1].text.as_str(), "i");
+        assert!(row[1].bold);
+        assert_eq!(row[3].text.as_str(), "中");
+        assert!(row[3].wide);
+        assert!(row[4].spacer);
+        assert_eq!(row[5].text.as_str(), "e\u{0301}");
+        // Erased BCE cells carry the RGB background with empty text
+        assert!(row[6].text.is_empty());
+        assert_eq!(row[6].bg, Some(Rgb::new(12, 34, 56)));
     }
 }
