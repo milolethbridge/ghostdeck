@@ -310,6 +310,7 @@ struct PendingAtlasUpload {
 pub struct GlyphAtlasCpu {
     font_size_px_bits: u32,
     cell_h_px_bits: u32,
+    is_light_theme: bool,
     baseline_y_px: i32,
     shelf_x: u32,
     shelf_y: u32,
@@ -330,6 +331,7 @@ impl GlyphAtlasCpu {
         Self {
             font_size_px_bits: 0,
             cell_h_px_bits: 0,
+            is_light_theme: false,
             baseline_y_px: 0,
             shelf_x: ATLAS_PAD,
             shelf_y: ATLAS_PAD,
@@ -344,16 +346,20 @@ impl GlyphAtlasCpu {
         }
     }
 
-    /// Ensure atlas is configured for the active physical font size and cell height.
+    /// Ensure atlas is configured for the active physical font size, cell height, and theme mode.
     /// Returns `true` if the atlas was reset (caller must trigger a full pane repack).
-    pub fn sync_metrics(&mut self, font_size_px: f32, cell_h_px: f32) -> bool {
+    pub fn sync_metrics(&mut self, font_size_px: f32, cell_h_px: f32, is_light_theme: bool) -> bool {
         let fs_bits = font_size_px.to_bits();
         let ch_bits = cell_h_px.to_bits();
-        if self.font_size_px_bits == fs_bits && self.cell_h_px_bits == ch_bits {
+        if self.font_size_px_bits == fs_bits
+            && self.cell_h_px_bits == ch_bits
+            && self.is_light_theme == is_light_theme
+        {
             return false;
         }
         self.font_size_px_bits = fs_bits;
         self.cell_h_px_bits = ch_bits;
+        self.is_light_theme = is_light_theme;
         self.shelf_x = ATLAS_PAD;
         self.shelf_y = ATLAS_PAD;
         self.shelf_h = 0;
@@ -478,13 +484,21 @@ impl GlyphAtlasCpu {
         ctx.flush();
         ctx.render(&mut pixmap, &mut self.vello_resources);
 
-        // Pre-bake Gamma(0.66) into the R8Unorm atlas coverage so fs_main needs zero pow() ops!
-        let lut = gamma_lut();
-        let alpha: Vec<u8> = pixmap
-            .data_as_u8_slice()
-            .chunks_exact(4)
-            .map(|px| lut[px[3] as usize])
-            .collect();
+        // Pre-bake Gamma(0.66) for dark themes (linear 1.0 for light themes) into R8Unorm atlas.
+        let alpha: Vec<u8> = if self.is_light_theme {
+            pixmap
+                .data_as_u8_slice()
+                .chunks_exact(4)
+                .map(|px| px[3])
+                .collect()
+        } else {
+            let lut = gamma_lut();
+            pixmap
+                .data_as_u8_slice()
+                .chunks_exact(4)
+                .map(|px| lut[px[3] as usize])
+                .collect()
+        };
 
         if self.shelf_x + w + ATLAS_PAD > ATLAS_SIZE {
             self.shelf_x = ATLAS_PAD;
@@ -762,7 +776,7 @@ pub fn sync_term_direct_to_gpu(
     font_size_px: f32,
     cell_h_px: f32,
 ) -> RenderFrameMeta {
-    let atlas_reset = atlas.sync_metrics(font_size_px, cell_h_px);
+    let atlas_reset = atlas.sync_metrics(font_size_px, cell_h_px, theme::current().is_light);
     let fs_bits = font_size_px.to_bits();
     let ch_bits = cell_h_px.to_bits();
     let metrics_changed = atlas_reset
@@ -781,8 +795,8 @@ pub fn sync_term_direct_to_gpu(
         staging,
         atlas,
         selection,
-        sel_fg_rgba: pack_rgba(theme::TEXT_PRIMARY),
-        sel_bg_rgba: pack_rgba(theme::ACCENT_SOFT),
+        sel_fg_rgba: pack_rgba(theme::text_primary()),
+        sel_bg_rgba: pack_rgba(theme::accent_soft()),
         active_cols,
         active_default_bg: Rgb::new(0x0B, 0x0D, 0x11),
         active_full: false,

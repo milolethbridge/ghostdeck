@@ -269,6 +269,8 @@ pub struct Workspace {
     #[serde(default = "default_font_size")]
     pub terminal_font_size: f32,
     #[serde(default)]
+    pub theme: crate::ui::theme::ThemeId,
+    #[serde(default)]
     pub window: WindowState,
     /// When `false` (default), remote hosts & groups are kept sorted alphabetically.
     /// Flips to `true` when the user drags-and-drops to customize the order.
@@ -299,6 +301,7 @@ impl Default for Workspace {
         Self {
             version: 1,
             terminal_font_size: 15.0,
+            theme: crate::ui::theme::ThemeId::GhostDeck,
             window: WindowState::default(),
             custom_order: false,
             defaults,

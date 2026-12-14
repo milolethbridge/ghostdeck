@@ -55,7 +55,7 @@ pub fn show_sftp_drawer(ui: &mut Ui, session: &Arc<SessionHandle>, state: &mut D
             RichText::new("SFTP")
                 .strong()
                 .size(13.0)
-                .color(theme::TEXT_PRIMARY),
+                .color(theme::text_primary()),
         );
         if loading {
             ui.spinner();
@@ -131,9 +131,9 @@ pub fn show_sftp_drawer(ui: &mut Ui, session: &Arc<SessionHandle>, state: &mut D
     }
 
     if let Some(err) = error_msg {
-        ui.label(RichText::new(err).small().color(theme::STATUS_RED));
+        ui.label(RichText::new(err).small().color(theme::status_red()));
     } else if let Some(msg) = status_msg {
-        ui.label(RichText::new(msg).small().color(theme::TEXT_MUTED));
+        ui.label(RichText::new(msg).small().color(theme::text_muted()));
     }
 
     ui.separator();
@@ -156,18 +156,18 @@ pub fn show_sftp_drawer(ui: &mut Ui, session: &Arc<SessionHandle>, state: &mut D
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let tag = if entry.is_dir {
-                            RichText::new("DIR").monospace().size(10.0).color(theme::STATUS_CYAN)
+                            RichText::new("DIR").monospace().size(10.0).color(theme::status_cyan())
                         } else if entry.is_symlink {
-                            RichText::new("LNK").monospace().size(10.0).color(theme::STATUS_AMBER)
+                            RichText::new("LNK").monospace().size(10.0).color(theme::status_amber())
                         } else {
-                            RichText::new("   ").monospace().size(10.0).color(theme::TEXT_MUTED)
+                            RichText::new("   ").monospace().size(10.0).color(theme::text_muted())
                         };
                         ui.label(tag);
 
                         let name_color = if entry.is_dir {
-                            theme::TEXT_PRIMARY
+                            theme::text_primary()
                         } else {
-                            theme::TEXT_SECONDARY
+                            theme::text_secondary()
                         };
                         let clicked = ui
                             .selectable_label(false, RichText::new(&entry.name).color(name_color).size(13.0))
@@ -182,7 +182,7 @@ pub fn show_sftp_drawer(ui: &mut Ui, session: &Arc<SessionHandle>, state: &mut D
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .small_button(RichText::new("x").color(theme::STATUS_RED))
+                                .small_button(RichText::new("x").color(theme::status_red()))
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .on_hover_text("Delete")
                                 .clicked()
@@ -212,7 +212,7 @@ pub fn show_sftp_drawer(ui: &mut Ui, session: &Arc<SessionHandle>, state: &mut D
                                     RichText::new(format_file_size(entry.size))
                                         .monospace()
                                         .size(11.0)
-                                        .color(theme::TEXT_MUTED),
+                                        .color(theme::text_muted()),
                                 );
                             }
                         });
@@ -223,7 +223,7 @@ pub fn show_sftp_drawer(ui: &mut Ui, session: &Arc<SessionHandle>, state: &mut D
                 ui.painter().rect_stroke(
                     row_resp.rect,
                     4.0,
-                    egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+                    egui::Stroke::new(1.0, theme::border_subtle()),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -239,14 +239,14 @@ pub fn show_tunnels_drawer(ui: &mut Ui, session: &Arc<SessionHandle>, state: &mu
         RichText::new("Port Forwards")
             .strong()
             .size(13.0)
-            .color(theme::TEXT_PRIMARY),
+            .color(theme::text_primary()),
     );
     ui.add_space(6.0);
 
     // Quick add form
     egui::Frame::new()
-        .fill(theme::BG_INPUT)
-        .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .fill(theme::bg_input())
+        .stroke(egui::Stroke::new(1.0, theme::border_subtle()))
         .corner_radius(6)
         .inner_margin(8.0)
         .show(ui, |ui| {
@@ -258,7 +258,7 @@ pub fn show_tunnels_drawer(ui: &mut Ui, session: &Arc<SessionHandle>, state: &mu
             state.fwd_direction = Some(dir);
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Bind:").small().color(theme::TEXT_MUTED));
+                ui.label(RichText::new("Bind:").small().color(theme::text_muted()));
                 ui.add(
                     egui::TextEdit::singleline(&mut state.fwd_bind_host)
                         .desired_width(92.0)
@@ -271,7 +271,7 @@ pub fn show_tunnels_drawer(ui: &mut Ui, session: &Arc<SessionHandle>, state: &mu
                 );
             });
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Dest:").small().color(theme::TEXT_MUTED));
+                ui.label(RichText::new("Dest:").small().color(theme::text_muted()));
                 ui.add(
                     egui::TextEdit::singleline(&mut state.fwd_target_host)
                         .desired_width(92.0)
@@ -318,21 +318,21 @@ pub fn show_tunnels_drawer(ui: &mut Ui, session: &Arc<SessionHandle>, state: &mu
             ui.label(
                 RichText::new("No tunnels active on this session.")
                     .small()
-                    .color(theme::TEXT_MUTED),
+                    .color(theme::text_muted()),
             );
         }
         for fwd in &forwards {
             egui::Frame::new()
-                .fill(theme::BG_ELEVATED)
-                .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .fill(theme::bg_elevated())
+                .stroke(egui::Stroke::new(1.0, theme::border_subtle()))
                 .corner_radius(6)
                 .inner_margin(8.0)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let dot = if fwd.active {
-                            theme::STATUS_GREEN
+                            theme::status_green()
                         } else if fwd.error.is_some() {
-                            theme::STATUS_RED
+                            theme::status_red()
                         } else {
                             Color32::from_gray(90)
                         };
@@ -341,7 +341,7 @@ pub fn show_tunnels_drawer(ui: &mut Ui, session: &Arc<SessionHandle>, state: &mu
                             RichText::new(fwd.rule.summary())
                                 .monospace()
                                 .size(12.0)
-                                .color(theme::TEXT_PRIMARY),
+                                .color(theme::text_primary()),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if fwd.active {
@@ -356,7 +356,7 @@ pub fn show_tunnels_drawer(ui: &mut Ui, session: &Arc<SessionHandle>, state: &mu
                         });
                     });
                     if let Some(ref err) = fwd.error {
-                        ui.label(RichText::new(err).small().color(theme::STATUS_RED));
+                        ui.label(RichText::new(err).small().color(theme::status_red()));
                     }
                 });
             ui.add_space(4.0);

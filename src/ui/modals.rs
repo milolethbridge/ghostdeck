@@ -26,6 +26,7 @@ pub enum PaletteAction {
     ConnectLocal,
     ConnectLocalAdmin,
     ConnectHost(Uuid),
+    SelectTheme(theme::ThemeId),
     QuickConnect(String),
 }
 
@@ -67,9 +68,28 @@ pub fn show_command_palette(
         .take(12)
         .collect();
 
+    let theme_matches: Vec<theme::ThemeId> = if q.is_empty() {
+        Vec::new()
+    } else {
+        theme::ThemeId::ALL
+            .iter()
+            .copied()
+            .filter(|t| {
+                "theme".contains(&q)
+                    || q.starts_with("theme ")
+                        && t.label()
+                            .to_lowercase()
+                            .contains(q.trim_start_matches("theme ").trim())
+                    || t.label().to_lowercase().contains(&q)
+            })
+            .take(8)
+            .collect()
+    };
+
     let local_offset = usize::from(show_local) + usize::from(show_local_admin);
+    let theme_offset = local_offset + matches.len();
     let has_adhoc = !q.is_empty();
-    let total_items = local_offset + matches.len() + usize::from(has_adhoc);
+    let total_items = theme_offset + theme_matches.len() + usize::from(has_adhoc);
     if total_items > 0 && palette.selected_idx >= total_items {
         palette.selected_idx = total_items - 1;
     }
@@ -100,9 +120,9 @@ pub fn show_command_palette(
         .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 96.0))
         .fixed_size(Vec2::new(540.0, 340.0))
         .frame(
-            egui::Frame::window(&ctx.style_of(egui::Theme::Dark))
-                .fill(theme::BG_ELEVATED)
-                .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+            egui::Frame::window(&ctx.style_of(theme::egui_theme()))
+                .fill(theme::bg_elevated())
+                .stroke(Stroke::new(1.0, theme::border_strong()))
                 .corner_radius(10)
                 .inner_margin(12.0),
         )
@@ -129,7 +149,7 @@ pub fn show_command_palette(
                 if show_local {
                     let is_sel = palette.selected_idx == 0;
                     let fill = if is_sel {
-                        theme::BG_SELECTED
+                        theme::bg_selected()
                     } else {
                         Color32::TRANSPARENT
                     };
@@ -143,13 +163,13 @@ pub fn show_command_palette(
                                 ui.label(
                                     RichText::new(local_pc_name)
                                         .strong()
-                                        .color(theme::TEXT_PRIMARY),
+                                        .color(theme::text_primary()),
                                 );
                                 ui.label(
                                     RichText::new("PowerShell")
                                         .monospace()
                                         .size(12.0)
-                                        .color(theme::STATUS_GREEN),
+                                        .color(theme::status_green()),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -157,7 +177,7 @@ pub fn show_command_palette(
                                         ui.label(
                                             RichText::new("This PC")
                                                 .small()
-                                                .color(theme::TEXT_SECONDARY),
+                                                .color(theme::text_secondary()),
                                         );
                                     },
                                 );
@@ -181,7 +201,7 @@ pub fn show_command_palette(
                     let admin_idx = usize::from(show_local);
                     let is_sel = palette.selected_idx == admin_idx;
                     let fill = if is_sel {
-                        theme::BG_SELECTED
+                        theme::bg_selected()
                     } else {
                         Color32::TRANSPARENT
                     };
@@ -195,13 +215,13 @@ pub fn show_command_palette(
                                 ui.label(
                                     RichText::new(format!("{local_pc_name} (Admin)"))
                                         .strong()
-                                        .color(theme::TEXT_PRIMARY),
+                                        .color(theme::text_primary()),
                                 );
                                 ui.label(
                                     RichText::new("Administrator PowerShell")
                                         .monospace()
                                         .size(12.0)
-                                        .color(theme::STATUS_AMBER),
+                                        .color(theme::status_amber()),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -209,7 +229,7 @@ pub fn show_command_palette(
                                         ui.label(
                                             RichText::new("This PC · UAC")
                                                 .small()
-                                                .color(theme::TEXT_SECONDARY),
+                                                .color(theme::text_secondary()),
                                         );
                                     },
                                 );
@@ -233,7 +253,7 @@ pub fn show_command_palette(
                     let idx = i + local_offset;
                     let is_sel = idx == palette.selected_idx;
                     let fill = if is_sel {
-                        theme::BG_SELECTED
+                        theme::bg_selected()
                     } else {
                         Color32::TRANSPARENT
                     };
@@ -244,12 +264,12 @@ pub fn show_command_palette(
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(name).strong().color(theme::TEXT_PRIMARY));
+                                ui.label(RichText::new(name).strong().color(theme::text_primary()));
                                 ui.label(
                                     RichText::new(hostname)
                                         .monospace()
                                         .size(12.0)
-                                        .color(theme::TEXT_MUTED),
+                                        .color(theme::text_muted()),
                                 );
                                 if let Some(gp) = group_path {
                                     ui.with_layout(
@@ -258,7 +278,7 @@ pub fn show_command_palette(
                                             ui.label(
                                                 RichText::new(gp)
                                                     .small()
-                                                    .color(theme::TEXT_SECONDARY),
+                                                    .color(theme::text_secondary()),
                                             );
                                         },
                                     );
@@ -279,11 +299,67 @@ pub fn show_command_palette(
                     }
                 }
 
+                for (i, &tid) in theme_matches.iter().enumerate() {
+                    let idx = theme_offset + i;
+                    let is_sel = idx == palette.selected_idx;
+                    let fill = if is_sel {
+                        theme::bg_selected()
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let pal = tid.palette();
+                    let resp = egui::Frame::new()
+                        .fill(fill)
+                        .corner_radius(5)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let (sw_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(14.0, 14.0), egui::Sense::hover());
+                                ui.painter().rect(
+                                    sw_rect,
+                                    3.0,
+                                    pal.bg_canvas,
+                                    Stroke::new(1.5, pal.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.label(
+                                    RichText::new(format!("Theme: {}", tid.label()))
+                                        .strong()
+                                        .color(theme::text_primary()),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(tid.subtitle())
+                                                .small()
+                                                .color(theme::text_muted()),
+                                        );
+                                    },
+                                );
+                            });
+                        })
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                    if resp.hovered() {
+                        palette.selected_idx = idx;
+                    }
+                    if resp.clicked() || (enter_pressed && is_sel) {
+                        action = Some(PaletteAction::SelectTheme(tid));
+                        palette.open = false;
+                        enter_pressed = false;
+                    }
+                }
+
                 if has_adhoc {
-                    let adhoc_idx = local_offset + matches.len();
+                    let adhoc_idx = theme_offset + theme_matches.len();
                     let is_sel = adhoc_idx == palette.selected_idx;
                     let fill = if is_sel {
-                        theme::BG_SELECTED
+                        theme::bg_selected()
                     } else {
                         Color32::TRANSPARENT
                     };
@@ -296,13 +372,13 @@ pub fn show_command_palette(
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("Quick connect:")
-                                        .color(theme::STATUS_CYAN)
+                                        .color(theme::status_cyan())
                                         .strong(),
                                 );
                                 ui.label(
                                     RichText::new(palette.query.trim())
                                         .monospace()
-                                        .color(theme::TEXT_PRIMARY),
+                                        .color(theme::text_primary()),
                                 );
                             });
                         })
@@ -322,6 +398,181 @@ pub fn show_command_palette(
         });
 
     action
+}
+
+/// Interactive Omarchy-inspired Theme Picker modal with 4-color swatches and live preview.
+pub fn show_theme_picker(
+    ctx: &egui::Context,
+    open: &mut bool,
+    current: theme::ThemeId,
+) -> Option<theme::ThemeId> {
+    if !*open {
+        return None;
+    }
+
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        *open = false;
+        return None;
+    }
+
+    let mut chosen = None;
+
+    // Keep scrim very subtle on the theme picker so live colors stay accurate behind it.
+    let screen = ctx.viewport_rect();
+    egui::Area::new(egui::Id::unique("theme_picker_scrim"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (_rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(screen, 0.0, Color32::from_black_alpha(45));
+            if resp.clicked() {
+                *open = false;
+            }
+        });
+    egui::Window::new("Appearance · Theme")
+        .order(egui::Order::Foreground)
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(430.0, 520.0))
+        .frame(
+            egui::Frame::window(&ctx.style_of(theme::egui_theme()))
+                .fill(theme::bg_elevated())
+                .stroke(Stroke::new(1.0, theme::border_strong()))
+                .corner_radius(10)
+                .inner_margin(14.0),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Theme")
+                            .strong()
+                            .size(16.0)
+                            .color(theme::text_primary()),
+                    );
+                    ui.label(
+                        RichText::new("GhostDeck default + Omarchy palettes · live preview")
+                            .size(12.0)
+                            .color(theme::text_muted()),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Done")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        *open = false;
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            ScrollArea::vertical()
+                .id_salt("theme_picker_scroll")
+                .max_height(435.0)
+                .show(ui, |ui| {
+                    for &tid in theme::ThemeId::ALL {
+                        let is_active = tid == current;
+                        let pal = tid.palette();
+
+                        let row_h = 38.0;
+                        let (rect, resp) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), row_h),
+                            egui::Sense::click(),
+                        );
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let hovered = resp.hovered();
+
+                        let fill = if is_active {
+                            theme::bg_selected()
+                        } else if hovered {
+                            theme::bg_hover()
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let stroke = if is_active {
+                            Stroke::new(1.0, theme::accent())
+                        } else {
+                            Stroke::NONE
+                        };
+                        let painter = ui.painter();
+                        if fill != Color32::TRANSPARENT || is_active {
+                            painter.rect(
+                                rect,
+                                egui::CornerRadius::same(6),
+                                fill,
+                                stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+
+                        // 4-color mini swatch preview (bg, accent, magenta, green)
+                        let (mr, mg, mb) = pal.term_ansi16[5];
+                        let swatches = [
+                            pal.bg_canvas,
+                            pal.accent,
+                            Color32::from_rgb(mr, mg, mb),
+                            pal.status_green,
+                        ];
+                        for (i, &col) in swatches.iter().enumerate() {
+                            let sx = rect.left() + 10.0 + i as f32 * 13.0;
+                            let sw_rect = egui::Rect::from_center_size(
+                                egui::Pos2::new(sx + 5.0, rect.center().y),
+                                Vec2::splat(10.0),
+                            );
+                            painter.rect(
+                                sw_rect,
+                                3.0,
+                                col,
+                                Stroke::new(1.0, pal.border_strong),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+
+                        // Theme name + subtitle
+                        let text_x = rect.left() + 68.0;
+                        painter.text(
+                            egui::Pos2::new(text_x, rect.center().y - 6.0),
+                            Align2::LEFT_CENTER,
+                            tid.label(),
+                            egui::FontId::proportional(13.5),
+                            theme::text_primary(),
+                        );
+                        painter.text(
+                            egui::Pos2::new(text_x, rect.center().y + 8.5),
+                            Align2::LEFT_CENTER,
+                            tid.subtitle(),
+                            egui::FontId::proportional(11.0),
+                            theme::text_muted(),
+                        );
+
+                        if is_active {
+                            painter.text(
+                                egui::Pos2::new(rect.right() - 12.0, rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                "Active",
+                                egui::FontId::monospace(11.0),
+                                theme::accent(),
+                            );
+                        }
+
+                        if resp.clicked() {
+                            chosen = Some(tid);
+                        }
+                        ui.add_space(2.0);
+                    }
+                });
+        });
+
+    chosen
 }
 
 pub enum EditorTarget {
@@ -558,9 +809,9 @@ pub fn show_node_editor(
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .default_size(Vec2::new(520.0, 560.0))
         .frame(
-            egui::Frame::window(&ctx.style_of(egui::Theme::Dark))
-                .fill(theme::BG_ELEVATED)
-                .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+            egui::Frame::window(&ctx.style_of(theme::egui_theme()))
+                .fill(theme::bg_elevated())
+                .stroke(Stroke::new(1.0, theme::border_strong()))
                 .corner_radius(10)
                 .inner_margin(16.0),
         )
@@ -572,7 +823,7 @@ pub fn show_node_editor(
                     .spacing([14.0, 9.0])
                     .min_row_height(26.0)
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Name").color(theme::TEXT_SECONDARY));
+                        ui.label(RichText::new("Name").color(theme::text_secondary()));
                         ui.add(
                             egui::TextEdit::singleline(&mut editor.name)
                                 .desired_width(FIELD_W)
@@ -581,7 +832,7 @@ pub fn show_node_editor(
                         ui.end_row();
 
                         if !is_group {
-                            ui.label(RichText::new("Host / IP").color(theme::TEXT_SECONDARY));
+                            ui.label(RichText::new("Host / IP").color(theme::text_secondary()));
                             ui.add(
                                 egui::TextEdit::singleline(&mut editor.hostname)
                                     .desired_width(FIELD_W)
@@ -591,7 +842,7 @@ pub fn show_node_editor(
                             ui.end_row();
                         }
 
-                        ui.label(RichText::new("Username").color(theme::TEXT_SECONDARY));
+                        ui.label(RichText::new("Username").color(theme::text_secondary()));
                         let user_hint = editor
                             .inherited_username
                             .as_ref()
@@ -604,7 +855,7 @@ pub fn show_node_editor(
                         );
                         ui.end_row();
 
-                        ui.label(RichText::new("Port").color(theme::TEXT_SECONDARY));
+                        ui.label(RichText::new("Port").color(theme::text_secondary()));
                         let port_hint = editor
                             .inherited_port
                             .as_ref()
@@ -617,7 +868,7 @@ pub fn show_node_editor(
                         );
                         ui.end_row();
 
-                        ui.label(RichText::new("Auth Method").color(theme::TEXT_SECONDARY));
+                        ui.label(RichText::new("Auth Method").color(theme::text_secondary()));
                         let current_label = editor
                             .auth_override
                             .as_ref()
@@ -651,7 +902,7 @@ pub fn show_node_editor(
                             });
                         ui.end_row();
 
-                        ui.label(RichText::new("Password").color(theme::TEXT_SECONDARY));
+                        ui.label(RichText::new("Password").color(theme::text_secondary()));
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 let pw_hint = if editor.has_saved_password && !editor.clear_saved_password {
@@ -691,13 +942,13 @@ pub fn show_node_editor(
                                 ui.label(
                                     RichText::new(format!("Inherits vault credential from group '{src}'"))
                                         .small()
-                                        .color(theme::TEXT_MUTED),
+                                        .color(theme::text_muted()),
                                 );
                             }
                         });
                         ui.end_row();
 
-                        ui.label(RichText::new("Identity Key").color(theme::TEXT_SECONDARY));
+                        ui.label(RichText::new("Identity Key").color(theme::text_secondary()));
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::TextEdit::singleline(&mut editor.identity_file)
@@ -716,7 +967,7 @@ pub fn show_node_editor(
                         });
                         ui.end_row();
 
-                        ui.label(RichText::new("Jump Host").color(theme::TEXT_SECONDARY));
+                        ui.label(RichText::new("Jump Host").color(theme::text_secondary()));
                         ui.horizontal(|ui| {
                             let jump_hint = editor
                                 .inherited_jump
@@ -744,7 +995,7 @@ pub fn show_node_editor(
                         });
                         ui.end_row();
 
-                        ui.label(RichText::new("Startup Cmd").color(theme::TEXT_SECONDARY));
+                        ui.label(RichText::new("Startup Cmd").color(theme::text_secondary()));
                         ui.add(
                             egui::TextEdit::singleline(&mut editor.startup_command)
                                 .desired_width(FIELD_W)
@@ -753,7 +1004,7 @@ pub fn show_node_editor(
                         );
                         ui.end_row();
 
-                        ui.label(RichText::new("Colour Tag").color(theme::TEXT_SECONDARY));
+                        ui.label(RichText::new("Colour Tag").color(theme::text_secondary()));
                         ui.horizontal(|ui| {
                             if ui
                                 .selectable_label(editor.color_tag.is_none(), "Inherit")
@@ -762,13 +1013,13 @@ pub fn show_node_editor(
                                 editor.color_tag = None;
                             }
                             for (label, hex) in theme::TAG_SWATCHES {
-                                let col = theme::parse_hex_color(hex).unwrap_or(theme::ACCENT);
+                                let col = theme::parse_hex_color(hex).unwrap_or(theme::accent());
                                 let selected = editor.color_tag.as_deref() == Some(*hex);
                                 let btn = egui::Button::new(RichText::new("●").color(col))
                                     .fill(if selected {
-                                        theme::BG_SELECTED
+                                        theme::bg_selected()
                                     } else {
-                                        theme::BG_INPUT
+                                        theme::bg_input()
                                     });
                                 if ui.add(btn).on_hover_text(*label).clicked() {
                                     editor.color_tag = Some((*hex).to_string());
@@ -785,7 +1036,7 @@ pub fn show_node_editor(
                     RichText::new("Port Forwards (auto-started on connect)")
                         .strong()
                         .size(13.0)
-                        .color(theme::TEXT_PRIMARY),
+                        .color(theme::text_primary()),
                 );
                 ui.add_space(4.0);
 
@@ -844,7 +1095,7 @@ pub fn show_node_editor(
                             RichText::new(rule.summary())
                                 .monospace()
                                 .size(12.0)
-                                .color(theme::TEXT_SECONDARY),
+                                .color(theme::text_secondary()),
                         );
                         if ui.small_button("Remove").clicked() {
                             remove_idx = Some(idx);
@@ -945,7 +1196,7 @@ pub fn show_node_editor(
                                 "Enter a Host / IP to save"
                             })
                             .small()
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                         );
                     }
                 });
@@ -980,9 +1231,9 @@ pub fn show_session_prompts(
                 "Verify SSH Host Key"
             };
             let accent = if prompt.key_changed {
-                theme::STATUS_RED
+                theme::status_red()
             } else {
-                theme::STATUS_AMBER
+                theme::status_amber()
             };
 
             paint_modal_scrim(ctx, "hostkey_scrim");
@@ -993,8 +1244,8 @@ pub fn show_session_prompts(
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .fixed_size(Vec2::new(470.0, 210.0))
                 .frame(
-                    egui::Frame::window(&ctx.style_of(egui::Theme::Dark))
-                        .fill(theme::BG_ELEVATED)
+                    egui::Frame::window(&ctx.style_of(theme::egui_theme()))
+                        .fill(theme::bg_elevated())
                         .stroke(Stroke::new(1.2, accent))
                         .corner_radius(10)
                         .inner_margin(16.0),
@@ -1004,7 +1255,7 @@ pub fn show_session_prompts(
                         RichText::new(format!("{}:{}", prompt.host, prompt.port))
                             .strong()
                             .size(14.0)
-                            .color(theme::TEXT_PRIMARY),
+                            .color(theme::text_primary()),
                     );
                     ui.add_space(6.0);
                     if prompt.key_changed {
@@ -1012,19 +1263,19 @@ pub fn show_session_prompts(
                             RichText::new(
                                 "This server's host key does NOT match ~/.ssh/known_hosts. Only continue if you rebuilt or reprovisioned this host.",
                             )
-                            .color(theme::STATUS_RED),
+                            .color(theme::status_red()),
                         );
                     } else {
                         ui.label(
                             RichText::new(
                                 "The authenticity of this host can't be established yet. Trust and save to ~/.ssh/known_hosts?",
                             )
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::text_secondary()),
                         );
                     }
                     ui.add_space(8.0);
                     egui::Frame::new()
-                        .fill(theme::BG_INPUT)
+                        .fill(theme::bg_input())
                         .corner_radius(6)
                         .inner_margin(8.0)
                         .show(ui, |ui| {
@@ -1032,7 +1283,7 @@ pub fn show_session_prompts(
                                 RichText::new(format!("{}  {}", prompt.algorithm, prompt.fingerprint))
                                     .monospace()
                                     .size(12.0)
-                                    .color(theme::STATUS_CYAN),
+                                    .color(theme::status_cyan()),
                             );
                         });
                     ui.add_space(12.0);
@@ -1077,14 +1328,14 @@ pub fn show_session_prompts(
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .fixed_size(Vec2::new(430.0, 170.0))
                 .frame(
-                    egui::Frame::window(&ctx.style_of(egui::Theme::Dark))
-                        .fill(theme::BG_ELEVATED)
-                        .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                    egui::Frame::window(&ctx.style_of(theme::egui_theme()))
+                        .fill(theme::bg_elevated())
+                        .stroke(Stroke::new(1.0, theme::border_strong()))
                         .corner_radius(10)
                         .inner_margin(16.0),
                 )
                 .show(ctx, |ui| {
-                    ui.label(RichText::new(&prompt.prompt).color(theme::TEXT_SECONDARY));
+                    ui.label(RichText::new(&prompt.prompt).color(theme::text_secondary()));
                     ui.add_space(8.0);
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut auth_ui.input)
@@ -1152,9 +1403,9 @@ pub fn show_exit_confirm_modal(
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .fixed_size(Vec2::new(430.0, 180.0))
         .frame(
-            egui::Frame::window(&ctx.style_of(egui::Theme::Dark))
-                .fill(theme::BG_ELEVATED)
-                .stroke(Stroke::new(1.0, theme::STATUS_AMBER))
+            egui::Frame::window(&ctx.style_of(theme::egui_theme()))
+                .fill(theme::bg_elevated())
+                .stroke(Stroke::new(1.0, theme::status_amber()))
                 .corner_radius(10)
                 .inner_margin(18.0),
         )
@@ -1165,7 +1416,7 @@ pub fn show_exit_confirm_modal(
                 RichText::new(format!(
                     "You have {count} active SSH {noun}. Closing GhostDeck will disconnect all open connections."
                 ))
-                .color(theme::TEXT_PRIMARY)
+                .color(theme::text_primary())
                 .size(13.0),
             );
             ui.add_space(8.0);
@@ -1176,8 +1427,8 @@ pub fn show_exit_confirm_modal(
                 String::new()
             };
             egui::Frame::new()
-                .fill(theme::BG_INPUT)
-                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .fill(theme::bg_input())
+                .stroke(Stroke::new(1.0, theme::border_subtle()))
                 .corner_radius(6)
                 .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
@@ -1186,7 +1437,7 @@ pub fn show_exit_confirm_modal(
                         RichText::new(format!("{}{suffix}", preview.join(", ")))
                             .monospace()
                             .size(12.0)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::text_secondary()),
                     );
                 });
 

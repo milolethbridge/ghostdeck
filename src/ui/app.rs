@@ -15,7 +15,7 @@ use crate::ssh::{LOCAL_HOST_ID, SessionHandle, SessionStatus, SshManager, local_
 use crate::ui::drawers::{DrawerUiState, show_sftp_drawer, show_tunnels_drawer};
 use crate::ui::modals::{
     AuthPromptUiState, CommandPaletteState, NodeEditorState, PaletteAction, show_command_palette,
-    show_exit_confirm_modal, show_node_editor, show_session_prompts,
+    show_exit_confirm_modal, show_node_editor, show_session_prompts, show_theme_picker,
 };
 use crate::ui::panes::{PaneNode, SplitAxis, WorkspaceTab};
 use crate::ui::terminal_gpu::{self, SharedGlyphAtlas};
@@ -83,6 +83,7 @@ pub struct GhostDeckApp {
     right_drawer: RightDrawer,
     drawer_state: DrawerUiState,
     palette: CommandPaletteState,
+    theme_picker_open: bool,
     editor: Option<NodeEditorState>,
     auth_ui: AuthPromptUiState,
     confirm_exit_open: bool,
@@ -93,7 +94,7 @@ pub struct GhostDeckApp {
 impl GhostDeckApp {
     pub fn new(cc: &eframe::CreationContext<'_>, workspace: Workspace) -> Self {
         configure_win32_window(cc);
-        theme::apply_theme(&cc.egui_ctx);
+        theme::apply_theme(&cc.egui_ctx, workspace.theme);
         let gpu_render_state = cc.wgpu_render_state.clone();
         if let Some(ref rs) = gpu_render_state {
             terminal_gpu::init_gpu_renderer(rs);
@@ -116,6 +117,7 @@ impl GhostDeckApp {
             right_drawer: RightDrawer::None,
             drawer_state: DrawerUiState::default(),
             palette: CommandPaletteState::default(),
+            theme_picker_open: false,
             editor: None,
             auth_ui: AuthPromptUiState::default(),
             confirm_exit_open: false,
@@ -162,6 +164,19 @@ impl GhostDeckApp {
                 }
             }
         });
+    }
+
+    fn set_theme(&mut self, ctx: &egui::Context, id: theme::ThemeId) {
+        self.workspace.theme = id;
+        theme::apply_theme(ctx, id);
+        let pal = id.palette();
+        for sess in self.sessions.values() {
+            if let Ok(mut term) = sess.terminal.lock() {
+                term.apply_palette(pal);
+            }
+        }
+        let _ = self.workspace.save();
+        ctx.request_repaint();
     }
 
     fn set_toast(&mut self, ctx: &egui::Context, msg: impl Into<String>) {
@@ -370,8 +385,8 @@ impl GhostDeckApp {
             .exact_size(bar_h)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_SIDEBAR)
-                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .fill(theme::bg_sidebar())
+                    .stroke(Stroke::new(1.0, theme::border_subtle()))
                     .inner_margin(Margin {
                         left: 10,
                         right: 0,
@@ -382,7 +397,7 @@ impl GhostDeckApp {
             .show(ui, |ui| {
                 // Reserve right-side utility pills + native window controls (3 * 46px = 138px)
                 let win_ctrl_w = 138.0;
-                let utils_w = if has_ssh_session { 210.0 } else { 80.0 };
+                let utils_w = if has_ssh_session { 276.0 } else { 146.0 };
                 let right_reserved = win_ctrl_w + utils_w + 12.0;
 
                 ui.horizontal_centered(|ui| {
@@ -405,7 +420,7 @@ impl GhostDeckApp {
                             .monospace()
                             .strong()
                             .size(13.0)
-                            .color(theme::ACCENT),
+                            .color(theme::accent()),
                     );
                     ui.add_space(-3.0);
                     ui.label(
@@ -413,25 +428,25 @@ impl GhostDeckApp {
                             .monospace()
                             .strong()
                             .size(13.0)
-                            .color(theme::STATUS_CYAN),
+                            .color(theme::status_cyan()),
                     );
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("GhostDeck")
                             .size(13.5)
-                            .color(theme::TEXT_SECONDARY),
+                            .color(theme::text_secondary()),
                     );
 
                     // Subtle active session breadcrumb (helpful when sidebar is collapsed)
                     if let Some((name, remote_title, dot_col, _is_local, is_admin)) = active_summary {
                         ui.add_space(4.0);
-                        ui.label(RichText::new("/").size(13.0).color(theme::BORDER_STRONG));
+                        ui.label(RichText::new("/").size(13.0).color(theme::border_strong()));
                         ui.add_space(4.0);
                         ui.label(RichText::new("●").size(8.5).color(dot_col));
                         ui.label(
                             RichText::new(truncate_str(&name, 28))
                                 .size(13.0)
-                                .color(theme::TEXT_PRIMARY),
+                                .color(theme::text_primary()),
                         );
                         if is_admin {
                             ui.label(
@@ -439,14 +454,14 @@ impl GhostDeckApp {
                                     .monospace()
                                     .strong()
                                     .size(10.5)
-                                    .color(theme::STATUS_AMBER),
+                                    .color(theme::status_amber()),
                             );
                         }
                         if !remote_title.is_empty() {
                             ui.label(
                                 RichText::new(format!("— {}", truncate_str(&remote_title, 44)))
                                     .size(12.5)
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::text_muted()),
                             );
                         }
                     }
@@ -499,6 +514,17 @@ impl GhostDeckApp {
                             self.palette.open = true;
                             self.palette.query.clear();
                             self.palette.just_opened = true;
+                            ctx.request_repaint();
+                        }
+
+                        ui.add_space(4.0);
+                        if subtle_pill_button(
+                            ui,
+                            "Theme",
+                            self.theme_picker_open,
+                            &format!("Switch Theme ({})", self.workspace.theme.label()),
+                        ) {
+                            self.theme_picker_open = !self.theme_picker_open;
                             ctx.request_repaint();
                         }
 
@@ -606,8 +632,8 @@ impl GhostDeckApp {
             .size_range(190.0..=380.0)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_SIDEBAR)
-                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .fill(theme::bg_sidebar())
+                    .stroke(Stroke::new(1.0, theme::border_subtle()))
                     .inner_margin(Margin::same(8)),
             )
             .show(ui, |ui| {
@@ -666,7 +692,7 @@ impl GhostDeckApp {
                             ui.label(
                                 RichText::new("THIS PC")
                                     .size(10.5)
-                                    .color(theme::TEXT_MUTED),
+                                    .color(theme::text_muted()),
                             );
                         });
                         ui.add_space(2.0);
@@ -691,7 +717,7 @@ impl GhostDeckApp {
                         ui.label(
                             RichText::new("QUICK SESSIONS")
                                 .size(10.5)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         );
                         ui.add_space(2.0);
                         for sess in matching_adhoc {
@@ -712,7 +738,7 @@ impl GhostDeckApp {
                         ui.label(
                             RichText::new("REMOTE HOSTS")
                                 .size(10.5)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         );
                         if is_custom_order {
                             ui.with_layout(
@@ -724,7 +750,7 @@ impl GhostDeckApp {
                                                 RichText::new("A-Z")
                                                     .monospace()
                                                     .size(10.5)
-                                                    .color(theme::TEXT_MUTED),
+                                                    .color(theme::text_muted()),
                                             )
                                             .frame(false),
                                         )
@@ -744,12 +770,12 @@ impl GhostDeckApp {
                         ui.label(
                             RichText::new("No saved remote hosts yet.")
                                 .size(12.0)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         );
                         ui.label(
                             RichText::new("Add a host, create a group with shared creds, or import ~/.ssh/config.")
                                 .size(12.0)
-                                .color(theme::TEXT_MUTED),
+                                .color(theme::text_muted()),
                         );
                     } else {
                         for node in &mut self.workspace.nodes {
@@ -782,7 +808,7 @@ impl GhostDeckApp {
                         let galley = painter.layout_no_wrap(
                             name,
                             egui::FontId::proportional(12.5),
-                            theme::TEXT_PRIMARY,
+                            theme::text_primary(),
                         );
                         let pill_rect = egui::Rect::from_min_size(
                             pos + Vec2::new(14.0, -12.0),
@@ -791,11 +817,11 @@ impl GhostDeckApp {
                         painter.rect(
                             pill_rect,
                             egui::CornerRadius::same(5),
-                            theme::BG_ELEVATED,
-                            Stroke::new(1.0, theme::ACCENT),
+                            theme::bg_elevated(),
+                            Stroke::new(1.0, theme::accent()),
                             egui::StrokeKind::Inside,
                         );
-                        painter.galley(pill_rect.min + Vec2::new(8.0, 4.0), galley, theme::TEXT_PRIMARY);
+                        painter.galley(pill_rect.min + Vec2::new(8.0, 4.0), galley, theme::text_primary());
                     }
                 }
             } else {
@@ -902,8 +928,8 @@ impl GhostDeckApp {
             .size_range(240.0..=520.0)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_SIDEBAR)
-                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .fill(theme::bg_sidebar())
+                    .stroke(Stroke::new(1.0, theme::border_subtle()))
                     .inner_margin(Margin::same(10)),
             )
             .show(ui, |ui| match self.right_drawer {
@@ -920,7 +946,7 @@ impl GhostDeckApp {
         let mut pending_reconnect: Option<Uuid> = None;
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG_CANVAS).inner_margin(0.0))
+            .frame(egui::Frame::new().fill(theme::bg_canvas()).inner_margin(0.0))
             .show(ui, |ui| {
                 if let Some(tab_id) = self.active_tab {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -949,13 +975,13 @@ impl GhostDeckApp {
                         RichText::new("GhostDeck")
                             .family(egui::FontFamily::Name("ui_semibold".into()))
                             .size(30.0)
-                            .color(theme::TEXT_PRIMARY),
+                            .color(theme::text_primary()),
                     );
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new("Native SSH Connection Manager · Powered by libghostty-vt")
                             .size(14.0)
-                            .color(theme::TEXT_MUTED),
+                            .color(theme::text_muted()),
                     );
                     ui.add_space(22.0);
 
@@ -1006,8 +1032,8 @@ impl GhostDeckApp {
                         let pad = ((ui.available_width() - card_w) * 0.5).floor().max(0.0);
                         ui.add_space(pad);
                         egui::Frame::new()
-                            .fill(theme::BG_SIDEBAR)
-                            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                            .fill(theme::bg_sidebar())
+                            .stroke(Stroke::new(1.0, theme::border_subtle()))
                             .corner_radius(8)
                             .inner_margin(Margin::symmetric(18, 14))
                             .show(ui, |ui| {
@@ -1025,8 +1051,8 @@ impl GhostDeckApp {
                                             ("Ctrl + / - / 0", "Zoom / reset terminal font"),
                                         ] {
                                             egui::Frame::new()
-                                                .fill(theme::BG_INPUT)
-                                                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                                                .fill(theme::bg_input())
+                                                .stroke(Stroke::new(1.0, theme::border_subtle()))
                                                 .corner_radius(4)
                                                 .inner_margin(Margin::symmetric(8, 3))
                                                 .show(ui, |ui| {
@@ -1034,13 +1060,13 @@ impl GhostDeckApp {
                                                         RichText::new(k)
                                                             .monospace()
                                                             .size(13.0)
-                                                            .color(theme::STATUS_CYAN),
+                                                            .color(theme::status_cyan()),
                                                     );
                                                 });
                                             ui.label(
                                                 RichText::new(v)
                                                     .size(14.0)
-                                                    .color(theme::TEXT_SECONDARY),
+                                                    .color(theme::text_secondary()),
                                             );
                                             ui.end_row();
                                         }
@@ -1081,7 +1107,7 @@ impl GhostDeckApp {
 
 impl eframe::App for GhostDeckApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        theme::BG_CANVAS.to_normalized_gamma_f32()
+        theme::bg_canvas().to_normalized_gamma_f32()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1127,8 +1153,11 @@ impl eframe::App for GhostDeckApp {
             let st = s.state.lock().unwrap();
             st.host_key_prompt.is_some() || st.password_prompt.is_some()
         });
-        let modal_open =
-            has_session_prompt || self.palette.open || self.editor.is_some() || self.confirm_exit_open;
+        let modal_open = has_session_prompt
+            || self.palette.open
+            || self.theme_picker_open
+            || self.editor.is_some()
+            || self.confirm_exit_open;
 
         // Render base workspace panels first so modals triggered by panel clicks appear on the same frame
         self.render_top_bar(ui);
@@ -1149,11 +1178,18 @@ impl eframe::App for GhostDeckApp {
                 PaletteAction::ConnectLocal => self.connect_local(&ctx, false, None),
                 PaletteAction::ConnectLocalAdmin => self.connect_local(&ctx, true, None),
                 PaletteAction::ConnectHost(id) => self.connect_host(&ctx, id, None),
+                PaletteAction::SelectTheme(id) => self.set_theme(&ctx, id),
                 PaletteAction::QuickConnect(target) => {
                     let settings = crate::model::config::parse_adhoc_target(&target);
                     self.spawn_session(&ctx, settings, None);
                 }
             }
+        }
+
+        if let Some(picked_theme) =
+            show_theme_picker(&ctx, &mut self.theme_picker_open, self.workspace.theme)
+        {
+            self.set_theme(&ctx, picked_theme);
         }
 
         if let Some(mut editor) = self.editor.take() {
@@ -1189,12 +1225,12 @@ impl eframe::App for GhostDeckApp {
                     .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -16.0))
                     .show(&ctx, |ui| {
                         egui::Frame::new()
-                            .fill(theme::BG_ELEVATED)
-                            .stroke(Stroke::new(1.0, theme::ACCENT))
+                            .fill(theme::bg_elevated())
+                            .stroke(Stroke::new(1.0, theme::accent()))
                             .corner_radius(6)
                             .inner_margin(Margin::symmetric(12, 8))
                             .show(ui, |ui| {
-                                ui.label(RichText::new(msg).size(12.0).color(theme::TEXT_PRIMARY));
+                                ui.label(RichText::new(msg).size(12.0).color(theme::text_primary()));
                             });
                     });
             } else {
@@ -1232,13 +1268,13 @@ fn render_pane_node(
             let view_state = term_views.entry(sid).or_default();
 
             let border = if is_focused {
-                Stroke::new(1.0, theme::BORDER_STRONG)
+                Stroke::new(1.0, theme::border_strong())
             } else {
-                Stroke::new(1.0, theme::BORDER_SUBTLE)
+                Stroke::new(1.0, theme::border_subtle())
             };
 
             egui::Frame::new()
-                .fill(theme::BG_CANVAS)
+                .fill(theme::bg_canvas())
                 .stroke(border)
                 .show(ui, |ui| {
                     ui.vertical(|ui| {
@@ -1249,7 +1285,7 @@ fn render_pane_node(
                             (st.status.clone(), active_fwds)
                         };
                         egui::Frame::new()
-                            .fill(theme::BG_SIDEBAR)
+                            .fill(theme::bg_sidebar())
                             .inner_margin(Margin::symmetric(8, 3))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -1263,21 +1299,26 @@ fn render_pane_node(
                                             .strong()
                                             .size(13.0)
                                             .color(if is_focused {
-                                                theme::TEXT_PRIMARY
+                                                theme::text_primary()
                                             } else {
-                                                theme::TEXT_SECONDARY
+                                                theme::text_secondary()
                                             }),
                                     );
                                     ui.label(
                                         RichText::new(&session.target_summary)
                                             .monospace()
                                             .size(12.0)
-                                            .color(theme::TEXT_MUTED),
+                                            .color(theme::text_muted()),
                                     );
                                     if session.is_admin {
+                                        let badge_bg = if theme::current().is_light {
+                                            Color32::from_rgb(0xFE, 0xF3, 0xC7)
+                                        } else {
+                                            Color32::from_rgb(0x2B, 0x22, 0x10)
+                                        };
                                         egui::Frame::new()
-                                            .fill(Color32::from_rgb(0x2B, 0x22, 0x10))
-                                            .stroke(Stroke::new(1.0, theme::STATUS_AMBER))
+                                            .fill(badge_bg)
+                                            .stroke(Stroke::new(1.0, theme::status_amber()))
                                             .corner_radius(4)
                                             .inner_margin(Margin::symmetric(5, 1))
                                             .show(ui, |ui| {
@@ -1286,7 +1327,7 @@ fn render_pane_node(
                                                         .monospace()
                                                         .strong()
                                                         .size(10.0)
-                                                        .color(theme::STATUS_AMBER),
+                                                        .color(theme::status_amber()),
                                                 );
                                             });
                                     }
@@ -1295,7 +1336,7 @@ fn render_pane_node(
                                             RichText::new(format!("[{fwd_count} fwd]"))
                                                 .monospace()
                                                 .size(12.0)
-                                                .color(theme::STATUS_CYAN),
+                                                .color(theme::status_cyan()),
                                         );
                                     }
 
@@ -1402,9 +1443,9 @@ fn render_pane_node(
                         split_rect,
                         0.0,
                         if sep.hovered() || sep.dragged() {
-                            theme::ACCENT
+                            theme::accent()
                         } else {
-                            theme::BORDER_SUBTLE
+                            theme::border_subtle()
                         },
                     );
 
@@ -1462,9 +1503,9 @@ fn render_pane_node(
                         split_rect,
                         0.0,
                         if sep.hovered() || sep.dragged() {
-                            theme::ACCENT
+                            theme::accent()
                         } else {
-                            theme::BORDER_SUBTLE
+                            theme::border_subtle()
                         },
                     );
 
@@ -1522,9 +1563,9 @@ fn render_local_pc_row(
     let is_live = sessions.iter().any(|s| s.status.is_connected());
     let has_sessions = !sessions.is_empty();
     let dot_col = if is_live {
-        theme::STATUS_GREEN
+        theme::status_green()
     } else {
-        theme::STATUS_CYAN
+        theme::status_cyan()
     };
 
     let row_h = 28.0;
@@ -1566,7 +1607,7 @@ fn render_local_pc_row(
 
     if row_hovered {
         ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(5), theme::BG_HOVER);
+            .rect_filled(rect, egui::CornerRadius::same(5), theme::bg_hover());
     }
 
     let painter = ui.painter();
@@ -1586,29 +1627,29 @@ fn render_local_pc_row(
         pc_name,
         egui::FontId::proportional(14.0),
         if has_sessions || row_hovered {
-            theme::TEXT_PRIMARY
+            theme::text_primary()
         } else {
-            theme::TEXT_SECONDARY
+            theme::text_secondary()
         },
     );
 
     // Subtle Admin shield + `+` buttons on the right (always visible on hover or when idle)
     if row_hovered || !has_sessions {
         if admin_resp.hovered() {
-            painter.rect_filled(admin_rect, 4.0, theme::BORDER_STRONG);
+            painter.rect_filled(admin_rect, 4.0, theme::border_strong());
         }
         draw_mini_shield(
             painter,
             admin_rect.center(),
             if admin_resp.hovered() {
-                theme::STATUS_AMBER
+                theme::status_amber()
             } else {
-                theme::TEXT_MUTED
+                theme::text_muted()
             },
         );
 
         if add_resp.hovered() {
-            painter.rect_filled(add_rect, 4.0, theme::BORDER_STRONG);
+            painter.rect_filled(add_rect, 4.0, theme::border_strong());
         }
         painter.text(
             add_rect.center(),
@@ -1616,9 +1657,9 @@ fn render_local_pc_row(
             "+",
             egui::FontId::proportional(14.0),
             if add_resp.hovered() {
-                theme::TEXT_PRIMARY
+                theme::text_primary()
             } else {
-                theme::TEXT_MUTED
+                theme::text_muted()
             },
         );
     } else {
@@ -1627,7 +1668,7 @@ fn render_local_pc_row(
             egui::Align2::RIGHT_CENTER,
             format!("{}", sessions.len()),
             egui::FontId::monospace(11.5),
-            theme::TEXT_MUTED,
+            theme::text_muted(),
         );
     }
 
@@ -1643,7 +1684,7 @@ fn render_local_pc_row(
             ui.close();
         }
         if ui
-            .button(RichText::new("New Administrator Terminal (UAC)").color(theme::STATUS_AMBER))
+            .button(RichText::new("New Administrator Terminal (UAC)").color(theme::status_amber()))
             .clicked()
         {
             *action = Some(SidebarAction::ConnectLocal { admin: true });
@@ -1750,7 +1791,7 @@ fn render_group_row(
         .color_tag
         .as_deref()
         .and_then(theme::parse_hex_color)
-        .unwrap_or(theme::TEXT_MUTED);
+        .unwrap_or(theme::text_muted());
 
     let row_h = 28.0;
     let sense = if drag.allow_drag {
@@ -1798,13 +1839,13 @@ fn render_group_row(
         ui.painter().rect(
             rect,
             egui::CornerRadius::same(5),
-            theme::ACCENT_SOFT,
-            Stroke::new(1.0, theme::ACCENT),
+            theme::accent_soft(),
+            Stroke::new(1.0, theme::accent()),
             egui::StrokeKind::Inside,
         );
     } else if hovered && drag.dragging_id.is_none() {
         ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(5), theme::BG_HOVER);
+            .rect_filled(rect, egui::CornerRadius::same(5), theme::bg_hover());
     }
 
     let arrow = if group.expanded || !filter.is_empty() {
@@ -1819,11 +1860,9 @@ fn render_group_row(
         format!("{arrow}  {}", group.name),
         egui::FontId::proportional(14.0),
         if is_being_dragged {
-            theme::TEXT_MUTED
-        } else if hovered {
-            Color32::WHITE
+            theme::text_muted()
         } else {
-            theme::TEXT_PRIMARY
+            theme::text_primary()
         },
     );
 
@@ -1834,9 +1873,9 @@ fn render_group_row(
         format!("{count}"),
         egui::FontId::monospace(12.0),
         if hovered {
-            theme::TEXT_SECONDARY
+            theme::text_secondary()
         } else {
-            theme::TEXT_MUTED
+            theme::text_muted()
         },
     );
     painter.circle_filled(
@@ -1851,7 +1890,7 @@ fn render_group_row(
                 egui::Pos2::new(rect.left() + indent, y),
                 egui::Pos2::new(rect.right(), y),
             ],
-            Stroke::new(2.0, theme::ACCENT),
+            Stroke::new(2.0, theme::accent()),
         );
     }
 
@@ -1879,7 +1918,7 @@ fn render_group_row(
         }
         ui.separator();
         if ui
-            .button(RichText::new("Delete Group").color(theme::STATUS_RED))
+            .button(RichText::new("Delete Group").color(theme::status_red()))
             .clicked()
         {
             *action = Some(SidebarAction::DeleteNode(group.id));
@@ -1908,7 +1947,7 @@ fn render_host_row(
     let has_sessions = !host_sessions.is_empty();
 
     let dot_col = if is_live {
-        theme::STATUS_GREEN
+        theme::status_green()
     } else if has_sessions {
         status_color(&host_sessions[0].status)
     } else {
@@ -1962,7 +2001,7 @@ fn render_host_row(
 
     if hovered && drag.dragging_id.is_none() {
         ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(5), theme::BG_HOVER);
+            .rect_filled(rect, egui::CornerRadius::same(5), theme::bg_hover());
     }
 
     let painter = ui.painter();
@@ -1987,11 +2026,11 @@ fn render_host_row(
         &host.name,
         egui::FontId::proportional(14.0),
         if is_being_dragged {
-            theme::TEXT_MUTED
+            theme::text_muted()
         } else if has_sessions || hovered {
-            theme::TEXT_PRIMARY
+            theme::text_primary()
         } else {
-            theme::TEXT_SECONDARY
+            theme::text_secondary()
         },
     );
 
@@ -2001,7 +2040,7 @@ fn render_host_row(
             egui::Align2::RIGHT_CENTER,
             format!("{}", host_sessions.len()),
             egui::FontId::monospace(11.5),
-            theme::TEXT_MUTED,
+            theme::text_muted(),
         );
     }
 
@@ -2011,7 +2050,7 @@ fn render_host_row(
                 egui::Pos2::new(rect.left() + indent, y),
                 egui::Pos2::new(rect.right(), y),
             ],
-            Stroke::new(2.0, theme::ACCENT),
+            Stroke::new(2.0, theme::accent()),
         );
     }
 
@@ -2038,7 +2077,7 @@ fn render_host_row(
             ui.close();
         }
         if ui
-            .button(RichText::new("Delete Host").color(theme::STATUS_RED))
+            .button(RichText::new("Delete Host").color(theme::status_red()))
             .clicked()
         {
             *action = Some(SidebarAction::DeleteNode(host.id));
@@ -2103,7 +2142,7 @@ fn render_session_child_row(
                 egui::Pos2::new(guide_x, rect.top()),
                 egui::Pos2::new(guide_x, rect.bottom()),
             ],
-            Stroke::new(1.0, theme::BORDER_SUBTLE),
+            Stroke::new(1.0, theme::border_subtle()),
         );
     }
 
@@ -2116,11 +2155,11 @@ fn render_session_child_row(
     );
 
     let fill = if sess.is_focused {
-        theme::BG_SELECTED
+        theme::bg_selected()
     } else if row_hovered {
-        theme::BG_HOVER
+        theme::bg_hover()
     } else if sess.is_active_tab {
-        theme::BG_ELEVATED
+        theme::bg_elevated()
     } else {
         Color32::TRANSPARENT
     };
@@ -2135,7 +2174,7 @@ fn render_session_child_row(
                 Vec2::new(2.0, bg_rect.height() - 8.0),
             ),
             1.0,
-            theme::ACCENT,
+            theme::accent(),
         );
     }
 
@@ -2167,15 +2206,15 @@ fn render_session_child_row(
         label,
         egui::FontId::proportional(12.5),
         if sess.is_focused || row_hovered {
-            theme::TEXT_PRIMARY
+            theme::text_primary()
         } else {
-            theme::TEXT_SECONDARY
+            theme::text_secondary()
         },
     );
 
     if show_close {
         if close_resp.hovered() {
-            painter.rect_filled(close_rect, 4.0, theme::BORDER_STRONG);
+            painter.rect_filled(close_rect, 4.0, theme::border_strong());
         }
         painter.text(
             close_rect.center(),
@@ -2183,9 +2222,9 @@ fn render_session_child_row(
             "×",
             egui::FontId::proportional(13.0),
             if close_resp.hovered() {
-                theme::TEXT_PRIMARY
+                theme::text_primary()
             } else {
-                theme::TEXT_MUTED
+                theme::text_muted()
             },
         );
     } else if sess.in_split {
@@ -2194,7 +2233,7 @@ fn render_session_child_row(
             egui::Align2::RIGHT_CENTER,
             "◫",
             egui::FontId::proportional(11.0),
-            theme::TEXT_MUTED,
+            theme::text_muted(),
         );
     }
 
@@ -2229,7 +2268,7 @@ fn render_session_child_row(
         }
         ui.separator();
         if ui
-            .button(RichText::new("Close Session").color(theme::STATUS_RED))
+            .button(RichText::new("Close Session").color(theme::status_red()))
             .clicked()
         {
             *action = Some(SidebarAction::CloseSession(sess.session_id));
@@ -2245,7 +2284,7 @@ fn icon_pill_button(ui: &mut egui::Ui, glyph: &str, size: f32, tooltip: &str) ->
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() {
         ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(5), theme::BG_HOVER);
+            .rect_filled(rect, egui::CornerRadius::same(5), theme::bg_hover());
     }
     ui.painter().text(
         rect.center(),
@@ -2253,9 +2292,9 @@ fn icon_pill_button(ui: &mut egui::Ui, glyph: &str, size: f32, tooltip: &str) ->
         glyph,
         egui::FontId::proportional(size),
         if resp.hovered() {
-            theme::TEXT_PRIMARY
+            theme::text_primary()
         } else {
-            theme::TEXT_SECONDARY
+            theme::text_secondary()
         },
     );
     resp.clicked()
@@ -2268,18 +2307,18 @@ fn subtle_pill_button(ui: &mut egui::Ui, label: &str, active: bool, tooltip: &st
         .on_hover_text(tooltip)
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let fill = if active {
-        theme::ACCENT_SOFT
+        theme::accent_soft()
     } else if resp.hovered() {
-        theme::BG_HOVER
+        theme::bg_hover()
     } else {
-        theme::BG_ELEVATED
+        theme::bg_elevated()
     };
     let stroke = if active {
-        Stroke::new(1.0, theme::ACCENT)
+        Stroke::new(1.0, theme::accent())
     } else if resp.hovered() {
-        Stroke::new(1.0, theme::BORDER_STRONG)
+        Stroke::new(1.0, theme::border_strong())
     } else {
-        Stroke::new(1.0, theme::BORDER_SUBTLE)
+        Stroke::new(1.0, theme::border_subtle())
     };
     ui.painter().rect(
         rect,
@@ -2294,9 +2333,9 @@ fn subtle_pill_button(ui: &mut egui::Ui, label: &str, active: bool, tooltip: &st
         label,
         egui::FontId::proportional(13.0),
         if active || resp.hovered() {
-            theme::TEXT_PRIMARY
+            theme::text_primary()
         } else {
-            theme::TEXT_SECONDARY
+            theme::text_secondary()
         },
     );
     resp.clicked()
@@ -2320,16 +2359,18 @@ fn window_caption_button(ui: &mut egui::Ui, kind: WindowBtnKind, tooltip: &str) 
         let bg = if is_close {
             theme::CLOSE_HOVER_BG
         } else {
-            theme::BG_HOVER
+            theme::bg_hover()
         };
         ui.painter().rect_filled(rect, 0.0, bg);
     }
 
     // Pixel-aligned crisp vector window icons (zero Unicode font baseline drift)
-    let stroke_color = if resp.hovered() {
+    let stroke_color = if resp.hovered() && is_close {
         Color32::WHITE
+    } else if resp.hovered() {
+        theme::text_primary()
     } else {
-        theme::TEXT_SECONDARY
+        theme::text_secondary()
     };
     let stroke = Stroke::new(1.15, stroke_color);
     let c = rect.center();
@@ -2406,7 +2447,7 @@ fn handle_window_resize_edges(ctx: &egui::Context) {
     .rect_stroke(
         rect,
         0.0,
-        Stroke::new(1.0, theme::BORDER_STRONG),
+        Stroke::new(1.0, theme::border_strong()),
         egui::StrokeKind::Inside,
     );
 
@@ -2459,12 +2500,12 @@ fn handle_window_resize_edges(ctx: &egui::Context) {
 
 fn status_color(status: &SessionStatus) -> Color32 {
     match status {
-        SessionStatus::Connected => theme::STATUS_GREEN,
+        SessionStatus::Connected => theme::status_green(),
         SessionStatus::Connecting(_)
         | SessionStatus::AwaitingHostKey
-        | SessionStatus::AwaitingAuth => theme::STATUS_AMBER,
-        SessionStatus::Disconnected(_) => theme::TEXT_MUTED,
-        SessionStatus::Error(_) => theme::STATUS_RED,
+        | SessionStatus::AwaitingAuth => theme::status_amber(),
+        SessionStatus::Disconnected(_) => theme::text_muted(),
+        SessionStatus::Error(_) => theme::status_red(),
     }
 }
 
@@ -2479,7 +2520,7 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 
 /// Configure native Windows HWND properties to eliminate resize flash/jitter and match the active
 /// monitor's native refresh rate:
-/// - Solid `#0B0D11` background brush matching `theme::BG_CANVAS`
+/// - Solid `#0B0D11` background brush matching `theme::bg_canvas()`
 /// - Native Windows 11 dark DWM mode & rounded corners
 /// - Strip `CS_HREDRAW | CS_VREDRAW`, suppress `WM_ERASEBKGND`, and pin `WM_NCCALCSIZE` top-left
 /// - Pace BOTH `WM_SIZE` and `WM_PAINT` during active border drags to the current monitor's native
@@ -2659,7 +2700,7 @@ fn configure_win32_window(cc: &eframe::CreationContext<'_>) {
         unsafe {
             refresh_monitor_hz(hwnd);
 
-            // Match theme::BG_CANVAS (#0B0D11 -> COLORREF 0x00BBGGRR)
+            // Match theme::bg_canvas() (#0B0D11 -> COLORREF 0x00BBGGRR)
             let brush = CreateSolidBrush(0x0011_0D0B);
             if !brush.is_null() {
                 SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush as isize);

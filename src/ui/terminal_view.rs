@@ -495,7 +495,7 @@ pub fn show_terminal_pane(
         painter.rect_filled(
             Rect::from_min_size(Pos2::new(rect.right() - 6.0, thumb_y), Vec2::new(3.5, thumb_h)),
             2.0,
-            theme::BORDER_STRONG,
+            theme::border_strong(),
         );
     }
 

@@ -605,10 +605,15 @@ impl GhosttyTerm {
             bell_count: 0,
         });
 
-        // GhostDeck Obsidian Dark theme colors
-        let default_bg = Rgb::new(0x0B, 0x0D, 0x11);
-        let default_fg = Rgb::new(0xE2, 0xE6, 0xF0);
-        let default_cursor = Rgb::new(0x7C, 0x9C, 0xFF);
+        // Apply active GhostDeck / Omarchy theme colors
+        let active_pal = crate::ui::theme::current();
+        let default_bg = Rgb::new(active_pal.term_bg.0, active_pal.term_bg.1, active_pal.term_bg.2);
+        let default_fg = Rgb::new(active_pal.term_fg.0, active_pal.term_fg.1, active_pal.term_fg.2);
+        let default_cursor = Rgb::new(
+            active_pal.term_cursor.0,
+            active_pal.term_cursor.1,
+            active_pal.term_cursor.2,
+        );
 
         unsafe {
             let ud = callbacks.as_mut() as *mut CallbackState as *mut c_void;
@@ -681,28 +686,10 @@ impl GhosttyTerm {
                 &cur as *const _ as *const c_void,
             );
 
-            // Start from Ghostty's default 256-color palette and refine ANSI 0..15 for high contrast
+            // Start from Ghostty's default 256-color palette and apply active theme ANSI 0..15
             let mut palette = [GhosttyColorRgb::default(); 256];
             ghostty_color_palette_default(palette.as_mut_ptr());
-            let base16: [(u8, u8, u8); 16] = [
-                (0x18, 0x1B, 0x24), // 0 black
-                (0xF8, 0x71, 0x71), // 1 red
-                (0x4A, 0xDE, 0x80), // 2 green
-                (0xFB, 0xBF, 0x24), // 3 yellow
-                (0x60, 0xA5, 0xFA), // 4 blue
-                (0xC0, 0x84, 0xFC), // 5 magenta
-                (0x22, 0xD3, 0xEE), // 6 cyan
-                (0xCB, 0xD5, 0xE1), // 7 white
-                (0x52, 0x5B, 0x70), // 8 bright black
-                (0xFC, 0xA5, 0xA5), // 9 bright red
-                (0x86, 0xEF, 0xAC), // 10 bright green
-                (0xFD, 0xE0, 0x47), // 11 bright yellow
-                (0x93, 0xC5, 0xFD), // 12 bright blue
-                (0xD8, 0xB4, 0xFE), // 13 bright magenta
-                (0x67, 0xE8, 0xF9), // 14 bright cyan
-                (0xF8, 0xFA, 0xFC), // 15 bright white
-            ];
-            for (i, (r, g, b)) in base16.into_iter().enumerate() {
+            for (i, (r, g, b)) in active_pal.term_ansi16.into_iter().enumerate() {
                 palette[i] = GhosttyColorRgb { r, g, b };
             }
             ghostty_terminal_set(
@@ -746,6 +733,62 @@ impl GhosttyTerm {
 
     pub fn rows(&self) -> u16 {
         self.rows
+    }
+
+    /// Live-update this terminal's background, foreground, cursor, and ANSI 0..15 palette.
+    pub fn apply_palette(&mut self, pal: &crate::ui::theme::ThemePalette) {
+        self.default_bg = Rgb::new(pal.term_bg.0, pal.term_bg.1, pal.term_bg.2);
+        self.default_fg = Rgb::new(pal.term_fg.0, pal.term_fg.1, pal.term_fg.2);
+        self.default_cursor = Rgb::new(pal.term_cursor.0, pal.term_cursor.1, pal.term_cursor.2);
+
+        unsafe {
+            let bg = GhosttyColorRgb {
+                r: self.default_bg.r,
+                g: self.default_bg.g,
+                b: self.default_bg.b,
+            };
+            let fg = GhosttyColorRgb {
+                r: self.default_fg.r,
+                g: self.default_fg.g,
+                b: self.default_fg.b,
+            };
+            let cur = GhosttyColorRgb {
+                r: self.default_cursor.r,
+                g: self.default_cursor.g,
+                b: self.default_cursor.b,
+            };
+            ghostty_terminal_set(
+                self.terminal,
+                GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND,
+                &bg as *const _ as *const c_void,
+            );
+            ghostty_terminal_set(
+                self.terminal,
+                GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND,
+                &fg as *const _ as *const c_void,
+            );
+            ghostty_terminal_set(
+                self.terminal,
+                GHOSTTY_TERMINAL_OPT_COLOR_CURSOR,
+                &cur as *const _ as *const c_void,
+            );
+
+            let mut palette = [GhosttyColorRgb::default(); 256];
+            ghostty_color_palette_default(palette.as_mut_ptr());
+            for (i, (r, g, b)) in pal.term_ansi16.into_iter().enumerate() {
+                palette[i] = GhosttyColorRgb { r, g, b };
+            }
+            ghostty_terminal_set(
+                self.terminal,
+                GHOSTTY_TERMINAL_OPT_COLOR_PALETTE,
+                palette.as_ptr() as *const c_void,
+            );
+        }
+
+        self.dirty = true;
+        self.gpu_dirty = true;
+        self.cached_snapshot = None;
+        self.cached_meta = None;
     }
 
     /// Feed raw VT bytes from SSH into `libghostty-vt`, returning any PTY reply bytes generated.
