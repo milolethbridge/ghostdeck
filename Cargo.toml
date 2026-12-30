@@ -1,6 +1,6 @@
 [package]
 name = "ghostdeck"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Minimalist native Windows SSH connection manager powered by libghostty-vt"
 license = "MIT"

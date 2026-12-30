@@ -14,6 +14,13 @@ Minimalist native Windows SSH & local terminal manager inspired by Sysinternals 
 - **17 built-in themes** — GhostDeck Obsidian Dark (default), 14 official [Omarchy](https://github.com/basecamp/omarchy) palettes (Tokyo Night, Catppuccin Mocha & Latte, Ethereal, Gruvbox, Nord, Kanagawa, Everforest, Rosé Pine, Flexoki Light, Matte Black, Osaka Jade, Ristretto, Hackerman), plus Miami Vice and Cobalt2 — switching updates UI chrome and every live terminal ANSI palette instantly.
 - **ProxyJump, port forwarding & SFTP** — Chain through bastion hosts, manage local (`-L`) and remote (`-R`) port forwards, browse/upload/download files over SFTP, and import from `~/.ssh/config`.
 
+## Connection safety and transfers (0.1.1)
+
+- GhostDeck saves connections by replacing the file atomically. The previous configuration is kept alongside it as `connections.toml.bak`. If the file cannot be read or parsed, GhostDeck warns you and refuses to overwrite it. To recover, close GhostDeck, keep a copy of the damaged file, then copy the backup to `connections.toml` and reopen the app.
+- Deleting a group shows the number of affected hosts. Use **Undo** in the sidebar before closing the app to restore the group.
+- SFTP jobs run in order without blocking the shell. Disconnecting cancels unfinished transfers and may leave a partial file.
+- Copying and rendering now track changed rows separately. Dragging a selection only repacks rows whose highlighting changes.
+
 ## Themes
 
 Click **Theme** in the titlebar (or press `Ctrl+K` and type a theme name) for live preview across both UI chrome and open terminals:

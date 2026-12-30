@@ -2,7 +2,7 @@
 ; Supports both system-wide Admin install (Program Files) and per-user install (%LOCALAPPDATA%\Programs)
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.1.1"
 #endif
 
 #ifndef BinaryPath

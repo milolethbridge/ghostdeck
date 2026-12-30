@@ -48,7 +48,7 @@ jobs:
       - name: Build Windows Installer (Inno Setup - Admin + Per-User)
         shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { "0.1.0" }
+          $ver = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { "0.1.1" }
           ./scripts/build-installer.ps1 -Version $ver -BinaryPath target/release/ghostdeck.exe
 
       - name: Build MSIX package (for Microsoft Store submission)
