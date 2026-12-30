@@ -243,7 +243,7 @@ struct Uniforms {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpuCell {
     pub fg_rgba: u32,
     pub bg_rgba: u32,
@@ -564,7 +564,7 @@ impl OutlinePen for PathPen<'_> {
 }
 
 /// Rare fallback cell (color emoji, CJK, or multi-codepoint grapheme cluster not in JetBrains Mono).
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FallbackGlyphCell {
     pub col: usize,
     pub row: usize,
@@ -768,6 +768,7 @@ impl GpuRowSink for DirectGpuSink<'_> {
 
 /// Stream dirty rows from `GhosttyTerm` directly into `staging.cells` in a single fused pass.
 /// Zero `CellSnapshot`, zero `CellText`, zero `.to_vec()` clones, zero `HashMap` hashing on ASCII!
+/// A selection change repacks (and re-uploads) only the rows whose highlight differs.
 pub fn sync_term_direct_to_gpu(
     term: &mut GhosttyTerm,
     staging: &mut PaneGpuStaging,
@@ -779,11 +780,17 @@ pub fn sync_term_direct_to_gpu(
     let atlas_reset = atlas.sync_metrics(font_size_px, cell_h_px, theme::current().is_light);
     let fs_bits = font_size_px.to_bits();
     let ch_bits = cell_h_px.to_bits();
-    let metrics_changed = atlas_reset
+    let repack_all = atlas_reset
         || staging.font_size_px_bits != fs_bits
         || staging.cell_h_px_bits != ch_bits
-        || staging.last_selection != selection
         || staging.cells.is_empty();
+    if !repack_all && staging.last_selection != selection {
+        term.mark_gpu_rows(selection.rows_changed_from(
+            staging.last_selection,
+            staging.cols,
+            staging.rows,
+        ));
+    }
 
     staging.font_size_px_bits = fs_bits;
     staging.cell_h_px_bits = ch_bits;
@@ -803,7 +810,7 @@ pub fn sync_term_direct_to_gpu(
         cur_row_sel: None,
     };
 
-    let meta = term.sync_gpu_rows(metrics_changed, &mut sink);
+    let meta = term.sync_gpu_rows(repack_all, &mut sink);
 
     // Coalesce newly dirtied rows into contiguous upload spans (accumulating cleanly if multiple
     // UI passes happen before prepare() drains them).
@@ -1199,6 +1206,91 @@ impl CallbackTrait for TerminalPaintCallback {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    fn sync(
+        term: &mut GhosttyTerm,
+        staging: &mut PaneGpuStaging,
+        atlas: &mut GlyphAtlasCpu,
+        sel: GridSelection,
+    ) {
+        sync_term_direct_to_gpu(term, staging, atlas, sel, 15.0, 21.0);
+    }
+
+    /// Stand-in for `prepare()`: return the row spans it would upload and mark them uploaded.
+    fn take_upload(staging: &mut PaneGpuStaging) -> Vec<(usize, usize)> {
+        let spans = if staging.full_dirty {
+            vec![(0, staging.rows)]
+        } else {
+            staging.dirty_spans.clone()
+        };
+        staging.full_dirty = false;
+        staging.dirty_spans.clear();
+        spans
+    }
+
+    #[test]
+    fn selection_drag_repacks_only_affected_rows_and_matches_full_repack() {
+        let mut term = GhosttyTerm::new(80, 24).unwrap();
+        for r in 0..23 {
+            // Inverse, faint, palette bg, plus wide and grapheme cells drawn by the fallback path.
+            term.write(
+                format!(
+                    "\x1b[7mrow{r:02}\x1b[0m \x1b[2mfaint\x1b[0m \x1b[44mbg\x1b[0m 中 e\u{301} end\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        let mut atlas = GlyphAtlasCpu::new();
+        let mut staging = PaneGpuStaging::default();
+        sync(&mut term, &mut staging, &mut atlas, GridSelection::default());
+        assert_eq!(take_upload(&mut staging), [(0, 24)]);
+
+        let select = |start, end, active| GridSelection { start, end, active };
+        let steps = [
+            (select((2, 5), (2, 5), true), vec![(5, 6)]), // press
+            (select((2, 5), (16, 5), true), vec![(5, 6)]), // along one row
+            (select((2, 5), (16, 5), true), vec![]),      // pointer held still
+            (select((2, 5), (18, 8), true), vec![(5, 9)]), // down
+            (select((2, 5), (20, 8), true), vec![(8, 9)]), // end column only
+            (select((2, 5), (20, 7), true), vec![(7, 9)]), // back up
+            (select((2, 5), (20, 3), true), vec![(3, 8)]), // above the anchor
+            (select((2, 5), (20, 3), false), vec![(3, 6)]), // cleared
+        ];
+        for (sel, expected_upload) in steps {
+            sync(&mut term, &mut staging, &mut atlas, sel);
+            assert_eq!(take_upload(&mut staging), expected_upload, "{sel:?}");
+
+            let mut full = PaneGpuStaging::default();
+            sync(&mut term, &mut full, &mut atlas, sel);
+            assert!(staging.cells == full.cells, "cells differ for {sel:?}");
+            assert_eq!(staging.row_fallbacks, full.row_fallbacks, "{sel:?}");
+        }
+    }
+
+    #[test]
+    fn selection_change_keeps_text_rows_consumed_by_a_copy() {
+        let mut term = GhosttyTerm::new(80, 24).unwrap();
+        term.write(b"one\r\ntwo\r\nthree");
+        let mut atlas = GlyphAtlasCpu::new();
+        let mut staging = PaneGpuStaging::default();
+        sync(&mut term, &mut staging, &mut atlas, GridSelection::default());
+        take_upload(&mut staging);
+
+        // Copy takes a snapshot between new output and the next frame, then the selection moves.
+        term.write(b"\x1b[3;1HTHREE");
+        let _ = term.snapshot();
+        let sel = GridSelection {
+            start: (0, 0),
+            end: (2, 0),
+            active: true,
+        };
+        sync(&mut term, &mut staging, &mut atlas, sel);
+        assert!(!staging.full_dirty);
+
+        let mut full = PaneGpuStaging::default();
+        sync(&mut term, &mut full, &mut atlas, sel);
+        assert!(staging.cells == full.cells);
+    }
 
     #[test]
     fn direct_vt_to_gpu_single_pass_is_fast_and_accurate() {

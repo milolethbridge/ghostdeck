@@ -51,6 +51,16 @@ impl GridSelection {
             Some((0, cols - 1))
         }
     }
+
+    /// Rows whose highlighted columns differ between `prev` and `self`.
+    pub fn rows_changed_from(
+        self,
+        prev: Self,
+        cols: usize,
+        rows: usize,
+    ) -> impl Iterator<Item = usize> {
+        (0..rows).filter(move |&row| self.row_range(row, cols) != prev.row_range(row, cols))
+    }
 }
 
 #[derive(Default)]
@@ -622,4 +632,56 @@ fn map_egui_key(key: Key) -> Option<TerminalKey> {
         Key::Slash => TerminalKey::Char('/'),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::terminal_gpu::{GlyphAtlasCpu, PaneGpuStaging};
+    use crate::vt::GhosttyTerm;
+
+    fn select(start: (usize, usize), end: (usize, usize)) -> GridSelection {
+        GridSelection {
+            start,
+            end,
+            active: true,
+        }
+    }
+
+    #[test]
+    fn copied_text_matches_what_the_gpu_already_drew() {
+        let mut term = GhosttyTerm::new(80, 24).unwrap();
+        let mut staging = PaneGpuStaging::default();
+        let mut atlas = GlyphAtlasCpu::new();
+        let sel = select((0, 0), (4, 1));
+
+        term.write(b"alpha\r\nbravo");
+        sync_term_direct_to_gpu(&mut term, &mut staging, &mut atlas, sel, 15.0, 21.0);
+        assert_eq!(extract_selection_text(&term.snapshot(), sel), "alpha\nbravo");
+
+        term.write(b"\x1b[2;1Hdelta");
+        sync_term_direct_to_gpu(&mut term, &mut staging, &mut atlas, sel, 15.0, 21.0);
+        assert_eq!(extract_selection_text(&term.snapshot(), sel), "alpha\ndelta");
+    }
+
+    #[test]
+    fn rows_changed_from_lists_only_rows_with_a_different_highlight() {
+        let changed = |a: GridSelection, b: GridSelection| -> Vec<usize> {
+            b.rows_changed_from(a, 80, 24).collect()
+        };
+        let none = GridSelection::default();
+
+        assert_eq!(changed(none, select((5, 3), (9, 3))), [3]);
+        assert_eq!(changed(select((5, 3), (9, 3)), select((5, 3), (10, 3))), [3]);
+        // Extending or shrinking touches the old end row through the new end row.
+        assert_eq!(changed(select((5, 3), (9, 6)), select((5, 3), (9, 8))), [6, 7, 8]);
+        assert_eq!(changed(select((5, 3), (9, 8)), select((5, 3), (9, 6))), [6, 7, 8]);
+        // Dragging back above the anchor.
+        assert_eq!(changed(select((5, 3), (9, 4)), select((5, 3), (9, 2))), [2, 3, 4]);
+        // Clearing repaints the old highlight; an inactive selection never highlights.
+        let mut cleared = select((5, 3), (9, 4));
+        cleared.active = false;
+        assert_eq!(changed(select((5, 3), (9, 4)), cleared), [3, 4]);
+        assert!(changed(cleared, none).is_empty());
+    }
 }

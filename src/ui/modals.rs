@@ -776,13 +776,21 @@ fn non_empty(s: &str) -> Option<String> {
     }
 }
 
-/// Render the Host/Group Editor modal. Returns `true` when the modal should close.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeEditorOutcome {
+    Open,
+    Cancelled,
+    /// The workspace was changed and still has to be saved by the caller.
+    Applied,
+}
+
+/// Render the Host/Group Editor modal.
 pub fn show_node_editor(
     ctx: &egui::Context,
     editor: &mut NodeEditorState,
     workspace: &mut Workspace,
-) -> bool {
-    let mut close = false;
+) -> NodeEditorOutcome {
+    let mut outcome = NodeEditorOutcome::Open;
     let is_group = editor.is_group();
     let title = match editor.target {
         EditorTarget::NewHost { .. } => "New SSH Host",
@@ -798,7 +806,7 @@ pub fn show_node_editor(
         .collect();
 
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        return true;
+        return NodeEditorOutcome::Cancelled;
     }
 
     paint_modal_scrim(ctx, "editor_scrim");
@@ -1182,11 +1190,10 @@ pub fn show_node_editor(
                         if !workspace.custom_order {
                             workspace.sort_alphabetical();
                         }
-                        let _ = workspace.save();
-                        close = true;
+                        outcome = NodeEditorOutcome::Applied;
                     }
                     if ui.button("Cancel").clicked() {
-                        close = true;
+                        outcome = NodeEditorOutcome::Cancelled;
                     }
                     if !can_save {
                         ui.label(
@@ -1203,7 +1210,7 @@ pub fn show_node_editor(
             });
         });
 
-    close
+    outcome
 }
 
 #[derive(Default)]
@@ -1471,6 +1478,81 @@ pub fn show_exit_confirm_modal(
     decision
 }
 
+/// Modal warning before deleting a group and everything inside it.
+/// Returns `Some(true)` to delete, `Some(false)` to cancel, or `None` while waiting.
+/// Enter is deliberately not a shortcut for deleting.
+pub fn show_delete_group_modal(
+    ctx: &egui::Context,
+    group_name: &str,
+    host_count: usize,
+) -> Option<bool> {
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        return Some(false);
+    }
+
+    let mut decision = None;
+    paint_modal_scrim(ctx, "delete_group_scrim");
+    egui::Window::new("Delete Group?")
+        .order(egui::Order::Foreground)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(Vec2::new(430.0, 150.0))
+        .frame(
+            egui::Frame::window(&ctx.style_of(theme::egui_theme()))
+                .fill(theme::bg_elevated())
+                .stroke(Stroke::new(1.0, theme::status_red()))
+                .corner_radius(10)
+                .inner_margin(18.0),
+        )
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new(group_name)
+                    .strong()
+                    .size(14.0)
+                    .color(theme::text_primary()),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(delete_group_message(host_count)).color(theme::text_secondary()),
+            );
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let delete_btn =
+                        egui::Button::new(RichText::new("Delete Group").color(Color32::WHITE))
+                            .fill(theme::CLOSE_HOVER_BG)
+                            .stroke(Stroke::NONE);
+                    if ui
+                        .add_sized([120.0, 28.0], delete_btn)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        decision = Some(true);
+                    }
+                    if ui
+                        .add_sized([92.0, 28.0], egui::Button::new("Cancel"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        decision = Some(false);
+                    }
+                });
+            });
+        });
+
+    decision
+}
+
+fn delete_group_message(host_count: usize) -> String {
+    let contents = match host_count {
+        0 => "It contains no saved hosts. Any subgroups will be deleted too.".to_string(),
+        1 => "This also deletes the 1 saved host in it, including any subgroups.".to_string(),
+        n => format!("This also deletes the {n} saved hosts in it, including any subgroups."),
+    };
+    format!("{contents} You can undo this until you close GhostDeck.")
+}
+
 fn paint_modal_scrim(ctx: &egui::Context, id: &'static str) {
     let screen = ctx.viewport_rect();
     egui::Area::new(egui::Id::unique(id))
@@ -1482,4 +1564,47 @@ fn paint_modal_scrim(ctx: &egui::Context, id: &'static str) {
             ui.painter()
                 .rect_filled(screen, 0.0, Color32::from_black_alpha(135));
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn delete_modal_decision(key: Option<Key>) -> Option<bool> {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: key
+                .map(|key| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let mut decision = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            decision = show_delete_group_modal(ui.ctx(), "Prod", 3);
+        });
+        // This headless UI test has no renderer to consume texture uploads.
+        output.textures_delta.clear();
+        decision
+    }
+
+    #[test]
+    fn delete_group_modal_needs_an_explicit_click() {
+        assert_eq!(delete_modal_decision(None), None);
+        assert_eq!(delete_modal_decision(Some(Key::Enter)), None);
+        assert_eq!(delete_modal_decision(Some(Key::Escape)), Some(false));
+    }
+
+    #[test]
+    fn delete_group_message_states_host_count() {
+        assert!(delete_group_message(0).contains("no saved hosts"));
+        assert!(delete_group_message(1).contains("1 saved host in"));
+        assert!(delete_group_message(12).contains("12 saved hosts in"));
+    }
 }

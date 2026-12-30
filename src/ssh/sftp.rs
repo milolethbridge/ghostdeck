@@ -1,11 +1,15 @@
 //! Built-in SFTP panel state and async operations over an active `russh` session.
 
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use russh_sftp::client::SftpSession;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::task::JoinSet;
+
+const BRIDGE_BUFFER: usize = 64 * 1024;
 
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
@@ -42,6 +46,48 @@ impl Default for SftpPanelState {
             status_message: None,
             error_message: None,
         }
+    }
+}
+
+/// An SFTP client that releases its transport as soon as it is dropped.
+///
+/// `SftpSession` hands its stream to detached tasks, and the writer cannot be cancelled
+/// while the server's receive window is full. It therefore gets an in-memory pipe, and
+/// the real stream lives in a task owned by this struct.
+pub struct SftpConnection {
+    session: SftpSession,
+    _bridge: JoinSet<()>,
+}
+
+impl SftpConnection {
+    pub async fn new<S>(mut stream: S) -> Result<Self>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (local, mut remote) = tokio::io::duplex(BRIDGE_BUFFER);
+        let mut bridge = JoinSet::new();
+        bridge.spawn(async move {
+            let _ = tokio::io::copy_bidirectional_with_sizes(
+                &mut stream,
+                &mut remote,
+                BRIDGE_BUFFER,
+                BRIDGE_BUFFER,
+            )
+            .await;
+        });
+        let session = SftpSession::new(local).await?;
+        Ok(Self {
+            session,
+            _bridge: bridge,
+        })
+    }
+}
+
+impl Deref for SftpConnection {
+    type Target = SftpSession;
+
+    fn deref(&self) -> &SftpSession {
+        &self.session
     }
 }
 
@@ -186,5 +232,36 @@ pub fn format_file_size(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / KB as f64)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::time::{sleep, timeout};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_connection_ends_tasks_blocked_on_writing() {
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let baseline = metrics.num_alive_tasks();
+
+        // The peer never reads, and the pipe is too small for the SFTP init packet.
+        let (stream, _peer) = tokio::io::duplex(4);
+        let connecting = tokio::spawn(SftpConnection::new(stream));
+        sleep(Duration::from_millis(50)).await;
+        assert!(!connecting.is_finished());
+
+        connecting.abort();
+        let _ = connecting.await;
+        timeout(Duration::from_secs(5), async {
+            while metrics.num_alive_tasks() > baseline {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("SFTP tasks outlived the connection");
     }
 }

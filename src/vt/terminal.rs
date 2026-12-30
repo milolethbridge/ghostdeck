@@ -526,6 +526,40 @@ impl StyleCache {
     }
 }
 
+/// Viewport rows one render-state consumer still has to rebuild.
+///
+/// `libghostty-vt` keeps a single set of dirty flags, so whichever consumer (GPU sync or snapshot)
+/// cleans them first would hide those rows from the other. `refresh_render_state` therefore copies
+/// the flags into one `PendingRows` per consumer, and each consumer clears only its own.
+#[derive(Default)]
+struct PendingRows {
+    full: bool,
+    rows: Vec<bool>,
+}
+
+impl PendingRows {
+    fn mark(&mut self, row: usize) {
+        if row >= self.rows.len() {
+            self.rows.resize(row + 1, false);
+        }
+        self.rows[row] = true;
+    }
+
+    fn any(&self) -> bool {
+        self.full || self.rows.contains(&true)
+    }
+
+    #[inline]
+    fn contains(&self, row: usize) -> bool {
+        self.full || self.rows.get(row).copied().unwrap_or(false)
+    }
+
+    fn clear(&mut self) {
+        self.full = false;
+        self.rows.fill(false);
+    }
+}
+
 /// Safe wrapper over a `libghostty-vt` terminal, its render state, and key encoder.
 pub struct GhosttyTerm {
     terminal: GhosttyTerminal,
@@ -542,6 +576,8 @@ pub struct GhosttyTerm {
     default_cursor: Rgb,
     dirty: bool,
     gpu_dirty: bool,
+    snap_pending: PendingRows,
+    gpu_pending: PendingRows,
     next_row_gen: u64,
     cached_snapshot: Option<Arc<TerminalSnapshot>>,
     cached_meta: Option<RenderFrameMeta>,
@@ -721,6 +757,8 @@ impl GhosttyTerm {
             default_cursor,
             dirty: true,
             gpu_dirty: true,
+            snap_pending: PendingRows::default(),
+            gpu_pending: PendingRows::default(),
             next_row_gen: 1,
             cached_snapshot: None,
             cached_meta: None,
@@ -963,6 +1001,53 @@ impl GhosttyTerm {
         &self.callbacks.title
     }
 
+    /// Pull terminal changes into the render state and hand its dirty rows to BOTH consumers.
+    /// This is the only place that may update or clean the shared render state.
+    fn refresh_render_state(&mut self) {
+        unsafe {
+            let _ = ghostty_render_state_update(self.render_state, self.terminal);
+
+            let mut dirty_state: c_int = GHOSTTY_RENDER_STATE_DIRTY_FULL;
+            let _ = ghostty_render_state_get(
+                self.render_state,
+                GHOSTTY_RENDER_STATE_DATA_DIRTY,
+                &mut dirty_state as *mut _ as *mut c_void,
+            );
+            if dirty_state == GHOSTTY_RENDER_STATE_DIRTY_FALSE {
+                return;
+            }
+
+            if dirty_state == GHOSTTY_RENDER_STATE_DIRTY_PARTIAL
+                && ghostty_render_state_get(
+                    self.render_state,
+                    GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                    &mut self.row_iter as *mut _ as *mut c_void,
+                ) == GHOSTTY_SUCCESS
+            {
+                let mut y: u16 = 0;
+                while ghostty_render_state_row_iterator_next_dirty(self.row_iter, &mut y) {
+                    self.snap_pending.mark(y as usize);
+                    self.gpu_pending.mark(y as usize);
+                }
+            } else {
+                self.snap_pending.full = true;
+                self.gpu_pending.full = true;
+            }
+
+            // Only clears flags; the row contents stay readable until the next update.
+            let _ = ghostty_render_state_clean(self.render_state);
+        }
+    }
+
+    /// Ask the next `sync_gpu_rows` to re-stream `rows` although their text did not change
+    /// (e.g. the selection highlight moved). Does not affect `snapshot`.
+    pub fn mark_gpu_rows(&mut self, rows: impl IntoIterator<Item = usize>) {
+        for row in rows {
+            self.gpu_pending.mark(row);
+            self.gpu_dirty = true;
+        }
+    }
+
     /// Single-pass direct VT → GPU cell synchronization with ZERO intermediate `CellSnapshot`
     /// allocations, ZERO `CellText` round-trips, and 0 FFI calls on idle frames.
     pub fn sync_gpu_rows<S: GpuRowSink>(&mut self, force_full: bool, sink: &mut S) -> RenderFrameMeta {
@@ -973,16 +1058,8 @@ impl GhosttyTerm {
         }
 
         let layout = cell_bit_layout();
+        self.refresh_render_state();
         unsafe {
-            let _ = ghostty_render_state_update(self.render_state, self.terminal);
-
-            let mut dirty_state: c_int = GHOSTTY_RENDER_STATE_DIRTY_FULL;
-            let _ = ghostty_render_state_get(
-                self.render_state,
-                GHOSTTY_RENDER_STATE_DATA_DIRTY,
-                &mut dirty_state as *mut _ as *mut c_void,
-            );
-
             let mut cols: u16 = self.cols;
             let mut rows: u16 = self.rows;
             let _ = ghostty_render_state_get(
@@ -1065,13 +1142,11 @@ impl GhosttyTerm {
                     && m.default_fg == default_fg
                     && m.default_bg == default_bg
             });
-            let full_dirty =
-                force_full || !prev_matches || dirty_state == GHOSTTY_RENDER_STATE_DIRTY_FULL;
+            let full_dirty = force_full || !prev_matches || self.gpu_pending.full;
 
             sink.begin_frame(cols as usize, rows as usize, default_bg, full_dirty);
 
-            let needs_rows = full_dirty || dirty_state != GHOSTTY_RENDER_STATE_DIRTY_FALSE;
-            if needs_rows
+            if (full_dirty || self.gpu_pending.any())
                 && ghostty_render_state_get(
                     self.render_state,
                     GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
@@ -1271,26 +1346,17 @@ impl GhosttyTerm {
                     }
                 };
 
-                if full_dirty {
-                    let mut row_idx = 0usize;
-                    while ghostty_render_state_row_iterator_next(self.row_iter) {
-                        if row_idx < rows as usize {
-                            stream_row(self.row_iter, &mut self.row_cells, row_idx);
-                        }
-                        row_idx += 1;
+                let mut row_idx = 0usize;
+                while row_idx < rows as usize
+                    && ghostty_render_state_row_iterator_next(self.row_iter)
+                {
+                    if full_dirty || self.gpu_pending.contains(row_idx) {
+                        stream_row(self.row_iter, &mut self.row_cells, row_idx);
                     }
-                } else {
-                    let mut y: u16 = 0;
-                    while ghostty_render_state_row_iterator_next_dirty(self.row_iter, &mut y) {
-                        let row_idx = y as usize;
-                        if row_idx < rows as usize {
-                            stream_row(self.row_iter, &mut self.row_cells, row_idx);
-                        }
-                    }
+                    row_idx += 1;
                 }
+                self.gpu_pending.clear();
             }
-
-            let _ = ghostty_render_state_clean(self.render_state);
 
             let meta = RenderFrameMeta {
                 cols,
@@ -1548,16 +1614,8 @@ impl GhosttyTerm {
 
     fn build_snapshot(&mut self) -> TerminalSnapshot {
         let layout = cell_bit_layout();
+        self.refresh_render_state();
         unsafe {
-            let _ = ghostty_render_state_update(self.render_state, self.terminal);
-
-            let mut dirty_state: c_int = GHOSTTY_RENDER_STATE_DIRTY_FULL;
-            let _ = ghostty_render_state_get(
-                self.render_state,
-                GHOSTTY_RENDER_STATE_DATA_DIRTY,
-                &mut dirty_state as *mut _ as *mut c_void,
-            );
-
             let mut cols: u16 = self.cols;
             let mut rows: u16 = self.rows;
             let _ = ghostty_render_state_get(
@@ -1635,61 +1693,24 @@ impl GhosttyTerm {
                 &mut scrollbar_raw as *mut _ as *mut c_void,
             );
 
-            let prev_reusable = self
+            // Reuse every clean row from the previous snapshot; `None` forces a full rebuild.
+            let snap_full = self.snap_pending.full;
+            let prev_grid = self
                 .cached_snapshot
                 .as_ref()
                 .filter(|prev| {
-                    dirty_state != GHOSTTY_RENDER_STATE_DIRTY_FULL
+                    !snap_full
                         && prev.cols == cols
                         && prev.rows == rows
                         && prev.default_fg == default_fg
                         && prev.default_bg == default_bg
                         && prev.grid.len() == rows as usize
                 })
-                .cloned();
+                .map(|prev| prev.grid.clone());
+            let rebuild_all = prev_grid.is_none();
+            let mut grid = prev_grid.unwrap_or_else(|| Vec::with_capacity(rows as usize));
 
-            let mut grid = if dirty_state == GHOSTTY_RENDER_STATE_DIRTY_FALSE {
-                if let Some(ref prev) = prev_reusable {
-                    prev.grid.clone()
-                } else {
-                    Vec::with_capacity(rows as usize)
-                }
-            } else if dirty_state == GHOSTTY_RENDER_STATE_DIRTY_PARTIAL {
-                if let Some(ref prev) = prev_reusable {
-                    let mut g = prev.grid.clone();
-                    if ghostty_render_state_get(
-                        self.render_state,
-                        GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
-                        &mut self.row_iter as *mut _ as *mut c_void,
-                    ) == GHOSTTY_SUCCESS
-                    {
-                        let mut style_cache = StyleCache::new();
-                        let mut utf8_buf = [0u8; 64];
-                        let mut y: u16 = 0;
-                        while ghostty_render_state_row_iterator_next_dirty(self.row_iter, &mut y) {
-                            let idx = y as usize;
-                            if idx < g.len() {
-                                let row_snap = self.decode_current_row(
-                                    layout,
-                                    cols as usize,
-                                    default_fg,
-                                    &colors.palette,
-                                    &mut style_cache,
-                                    &mut utf8_buf,
-                                );
-                                g[idx] = Arc::new(row_snap);
-                            }
-                        }
-                    }
-                    g
-                } else {
-                    Vec::with_capacity(rows as usize)
-                }
-            } else {
-                Vec::with_capacity(rows as usize)
-            };
-
-            if grid.is_empty()
+            if (rebuild_all || self.snap_pending.any())
                 && ghostty_render_state_get(
                     self.render_state,
                     GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
@@ -1698,20 +1719,27 @@ impl GhosttyTerm {
             {
                 let mut style_cache = StyleCache::new();
                 let mut utf8_buf = [0u8; 64];
+                let mut row_idx = 0usize;
                 while ghostty_render_state_row_iterator_next(self.row_iter) {
-                    let row_snap = self.decode_current_row(
-                        layout,
-                        cols as usize,
-                        default_fg,
-                        &colors.palette,
-                        &mut style_cache,
-                        &mut utf8_buf,
-                    );
-                    grid.push(Arc::new(row_snap));
+                    if rebuild_all || self.snap_pending.contains(row_idx) {
+                        let row_snap = Arc::new(self.decode_current_row(
+                            layout,
+                            cols as usize,
+                            default_fg,
+                            &colors.palette,
+                            &mut style_cache,
+                            &mut utf8_buf,
+                        ));
+                        if rebuild_all {
+                            grid.push(row_snap);
+                        } else if let Some(slot) = grid.get_mut(row_idx) {
+                            *slot = row_snap;
+                        }
+                    }
+                    row_idx += 1;
                 }
+                self.snap_pending.clear();
             }
-
-            let _ = ghostty_render_state_clean(self.render_state);
 
             TerminalSnapshot {
                 cols,
@@ -1846,6 +1874,147 @@ mod tests {
             .map(|c| c.text.as_str())
             .collect();
         assert_eq!(row2, "updated");
+    }
+
+    /// Records which rows `sync_gpu_rows` streamed and the text each row ended up with.
+    #[derive(Default)]
+    struct RecordingSink {
+        full: bool,
+        streamed: Vec<usize>,
+        text: Vec<String>,
+    }
+
+    impl RecordingSink {
+        fn sync(&mut self, term: &mut GhosttyTerm) {
+            self.full = false;
+            self.streamed.clear();
+            term.sync_gpu_rows(false, self);
+        }
+    }
+
+    impl GpuRowSink for RecordingSink {
+        fn begin_frame(&mut self, _cols: usize, rows: usize, _default_bg: Rgb, full: bool) {
+            self.full = full;
+            self.text.resize(rows, String::new());
+        }
+
+        fn begin_row(&mut self, row: usize) {
+            self.streamed.push(row);
+            self.text[row].clear();
+        }
+
+        fn blank_cell(&mut self, row: usize, _col: usize) {
+            self.text[row].push(' ');
+        }
+
+        fn cell(
+            &mut self,
+            row: usize,
+            _col: usize,
+            _fg: Rgb,
+            _bg: Option<Rgb>,
+            text: DirectCellText<'_>,
+            _attrs: u8,
+        ) {
+            match text {
+                DirectCellText::Empty => self.text[row].push(' '),
+                DirectCellText::Char(ch) => self.text[row].push(ch),
+                DirectCellText::Grapheme(s) => self.text[row].push_str(s),
+            }
+        }
+    }
+
+    fn snapshot_row(snap: &TerminalSnapshot, row: usize) -> String {
+        let text: String = snap.grid[row]
+            .cells
+            .iter()
+            .map(|c| if c.text.is_empty() { " " } else { c.text.as_str() })
+            .collect();
+        text.trim_end().to_string()
+    }
+
+    #[test]
+    fn snapshot_sees_rows_already_consumed_by_gpu_sync() {
+        let mut term = GhosttyTerm::new(80, 24).unwrap();
+        let mut gpu = RecordingSink::default();
+        term.write(b"line0\r\nline1\r\nline2");
+        let before = term.snapshot();
+        gpu.sync(&mut term);
+
+        // Two separate GPU frames each consume a different row before the next copy.
+        term.write(b"\x1b[1;1Hfirst");
+        gpu.sync(&mut term);
+        term.write(b"\x1b[3;1Hthird");
+        gpu.sync(&mut term);
+
+        let after = term.snapshot();
+        assert_eq!(snapshot_row(&after, 0), "first");
+        assert_eq!(snapshot_row(&after, 1), "line1");
+        assert_eq!(snapshot_row(&after, 2), "third");
+        // Still incremental: an untouched row is shared, not rebuilt.
+        assert!(Arc::ptr_eq(&before.grid[5], &after.grid[5]));
+    }
+
+    #[test]
+    fn gpu_sync_sees_rows_already_consumed_by_snapshot() {
+        let mut term = GhosttyTerm::new(80, 24).unwrap();
+        let mut gpu = RecordingSink::default();
+        term.write(b"line0\r\nline1\r\nline2");
+        gpu.sync(&mut term);
+
+        term.write(b"\x1b[1;1Hfirst");
+        let _ = term.snapshot();
+        term.write(b"\x1b[3;1Hthird");
+        let _ = term.snapshot();
+
+        gpu.sync(&mut term);
+        assert!(!gpu.full);
+        assert!(gpu.streamed.contains(&0) && gpu.streamed.contains(&2));
+        assert!(!gpu.streamed.contains(&5));
+        assert_eq!(gpu.text[0].trim_end(), "first");
+        assert_eq!(gpu.text[2].trim_end(), "third");
+
+        // Consumed once: an idle frame streams nothing.
+        gpu.sync(&mut term);
+        assert!(gpu.streamed.is_empty());
+    }
+
+    #[test]
+    fn full_redraw_reaches_both_consumers() {
+        let mut term = GhosttyTerm::new(80, 24).unwrap();
+        let mut gpu = RecordingSink::default();
+        term.write(b"primary");
+        gpu.sync(&mut term);
+        let _ = term.snapshot();
+
+        // Entering the alternate screen dirties everything; the GPU consumes it first.
+        term.write(b"\x1b[?1049h\x1b[Halternate");
+        gpu.sync(&mut term);
+        assert!(gpu.full);
+        assert_eq!(snapshot_row(&term.snapshot(), 0), "alternate");
+
+        // Leaving it dirties everything again; the snapshot consumes it first.
+        term.write(b"\x1b[?1049l");
+        assert_eq!(snapshot_row(&term.snapshot(), 0), "primary");
+        gpu.sync(&mut term);
+        assert!(gpu.full);
+        assert_eq!(gpu.text[0].trim_end(), "primary");
+    }
+
+    #[test]
+    fn mark_gpu_rows_streams_only_those_rows_and_keeps_snapshot_cached() {
+        let mut term = GhosttyTerm::new(80, 24).unwrap();
+        let mut gpu = RecordingSink::default();
+        term.write(b"line0\r\nline1\r\nline2");
+        gpu.sync(&mut term);
+        let before = term.snapshot();
+
+        term.mark_gpu_rows([1, 4]);
+        gpu.sync(&mut term);
+        assert!(!gpu.full);
+        assert_eq!(gpu.streamed, [1, 4]);
+        assert_eq!(gpu.text[1].trim_end(), "line1");
+        assert!(Arc::ptr_eq(&before, &term.snapshot()));
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! Hierarchical RDCMan-style connection tree with inherited group settings and TOML persistence.
 
-use std::path::PathBuf;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -280,6 +281,20 @@ pub struct Workspace {
     pub defaults: GroupSettings,
     #[serde(default)]
     pub nodes: Vec<TreeNode>,
+    /// Why the config on disk could not be loaded. While set, `save` never touches that file.
+    #[serde(skip)]
+    load_error: Option<String>,
+}
+
+/// A group removed by [`Workspace::delete_group`], with enough context to put it back into a tree
+/// that may have been edited since.
+#[derive(Clone, Debug)]
+pub struct DeletedGroup {
+    pub group: GroupNode,
+    /// Parent groups, outermost first.
+    ancestors: Vec<Uuid>,
+    preceding_siblings: Vec<Uuid>,
+    following_siblings: Vec<Uuid>,
 }
 
 fn default_version() -> u32 {
@@ -306,6 +321,7 @@ impl Default for Workspace {
             custom_order: false,
             defaults,
             nodes: Vec::new(),
+            load_error: None,
         }
     }
 }
@@ -316,32 +332,78 @@ impl Workspace {
         base.join("GhostDeck").join("connections.toml")
     }
 
+    /// Load the saved workspace, or start with defaults when there is none yet.
+    /// If a config exists but can't be read, defaults are returned with [`Self::load_error`] set.
     pub fn load_or_default() -> Self {
-        let path = Self::config_path();
-        if path.exists() {
-            if let Some(mut ws) = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|s| toml::from_str::<Workspace>(&s).ok())
-            {
+        Self::load_from(&Self::config_path())
+    }
+
+    fn load_from(path: &Path) -> Self {
+        match read_config(path) {
+            Ok(Some((_, mut ws))) => {
                 if !ws.custom_order {
                     ws.sort_alphabetical();
                 }
-                return ws;
+                ws
+            }
+            Ok(None) => Self::default(),
+            Err(e) => {
+                let mut message = format!("{e:#}");
+                let backup = backup_path(path);
+                if backup.exists() {
+                    message.push_str(&format!("\nA backup is available at {}", backup.display()));
+                }
+                tracing::error!("could not load connections: {message}");
+                Self {
+                    load_error: Some(message),
+                    ..Self::default()
+                }
             }
         }
-        Self::default()
     }
 
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
+    /// Atomically replace the saved config, keeping the previous version as `connections.toml.bak`.
+    /// Fails without touching the existing file if that file is not a readable config.
     pub fn save(&self) -> Result<()> {
-        let path = Self::config_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create config directory {}", parent.display()))?;
+        self.save_to(&Self::config_path())
+    }
+
+    fn save_to(&self, path: &Path) -> Result<()> {
+        if let Some(ref err) = self.load_error {
+            bail!("not overwriting a config that could not be loaded: {err}");
         }
         let body = toml::to_string_pretty(self).context("serialize connections.toml")?;
-        std::fs::write(&path, body)
-            .with_context(|| format!("write {}", path.display()))?;
-        Ok(())
+
+        // Re-read the file so damage or a bad hand edit since startup is not overwritten either.
+        match read_config(path).context("not overwriting the existing config")? {
+            Some((old_body, _)) if old_body == body => return Ok(()),
+            Some((old_body, old)) => {
+                // Window geometry changes on nearly every exit; don't let that alone push the last
+                // real edit out of the backup.
+                let mut old_window_only = self.clone();
+                old_window_only.window = old.window;
+                let old_window_body = toml::to_string_pretty(&old_window_only)
+                    .context("serialize connections.toml")?;
+                if old_window_body != old_body {
+                    write_atomic(&backup_path(path), &old_body)
+                        .context("back up connections.toml")?;
+                }
+            }
+            None => {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("create config directory {}", parent.display()))?;
+                }
+            }
+        }
+
+        // Write through a symlinked config instead of replacing the link itself.
+        let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        write_atomic(&target, &body)
     }
 
     /// Resolve a host's effective settings by walking Workspace defaults -> ancestor groups -> host overrides.
@@ -695,6 +757,124 @@ impl Workspace {
         }
         walk(&mut self.nodes, id)
     }
+
+    /// Remove a group and everything inside it, returning what [`Self::restore_group`] needs.
+    pub fn delete_group(&mut self, id: Uuid) -> Option<DeletedGroup> {
+        fn walk(
+            nodes: &mut Vec<TreeNode>,
+            id: Uuid,
+            ancestors: &mut Vec<Uuid>,
+        ) -> Option<DeletedGroup> {
+            for idx in 0..nodes.len() {
+                let TreeNode::Group(g) = &mut nodes[idx] else {
+                    continue;
+                };
+                if g.id != id {
+                    ancestors.push(g.id);
+                    let found = walk(&mut g.children, id, ancestors);
+                    ancestors.pop();
+                    if found.is_some() {
+                        return found;
+                    }
+                    continue;
+                }
+                let TreeNode::Group(group) = nodes.remove(idx) else {
+                    return None;
+                };
+                return Some(DeletedGroup {
+                    group,
+                    ancestors: ancestors.clone(),
+                    preceding_siblings: nodes[..idx].iter().map(TreeNode::id).collect(),
+                    following_siblings: nodes[idx..].iter().map(TreeNode::id).collect(),
+                });
+            }
+            None
+        }
+        walk(&mut self.nodes, id, &mut Vec::new())
+    }
+
+    /// Put a deleted group back next to its surviving neighbours, leaving every other node as it is
+    /// now. If its parent is gone too, it goes into the nearest surviving ancestor (or the root).
+    pub fn restore_group(&mut self, deleted: DeletedGroup) {
+        let mut parent = None;
+        for id in deleted.ancestors.iter().rev() {
+            if self.find_group_mut(*id).is_some() {
+                parent = Some(*id);
+                break;
+            }
+        }
+        let siblings = if let Some(id) = parent {
+            &mut self.find_group_mut(id).expect("found above").children
+        } else {
+            &mut self.nodes
+        };
+
+        let mut index = siblings.len();
+        if let Some(i) = first_position(siblings, deleted.preceding_siblings.iter().rev()) {
+            index = i + 1;
+        } else if let Some(i) = first_position(siblings, deleted.following_siblings.iter()) {
+            index = i;
+        }
+        siblings.insert(index, TreeNode::Group(deleted.group));
+
+        if !self.custom_order {
+            self.sort_alphabetical();
+        }
+    }
+}
+
+/// Index of the first of `ids` that is present in `nodes`.
+fn first_position<'a>(
+    nodes: &[TreeNode],
+    mut ids: impl Iterator<Item = &'a Uuid>,
+) -> Option<usize> {
+    ids.find_map(|id| nodes.iter().position(|n| n.id() == *id))
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    path.with_extension("toml.bak")
+}
+
+/// Read and parse a config file. `Ok(None)` means there is no file, as opposed to an unusable one.
+fn read_config(path: &Path) -> Result<Option<(String, Workspace)>> {
+    let body = match std::fs::read_to_string(path) {
+        Ok(body) => body,
+        // A dangling symlink also reads as NotFound, but something is configured there.
+        Err(e) if e.kind() == ErrorKind::NotFound && std::fs::symlink_metadata(path).is_err() => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    // Empty TOML parses as an empty workspace, but we never write that: it is a truncated file.
+    if body.trim().is_empty() {
+        bail!("{} is empty", path.display());
+    }
+    let workspace =
+        toml::from_str(&body).with_context(|| format!("parse {}", path.display()))?;
+    Ok(Some((body, workspace)))
+}
+
+/// Replace `path` in one step via a flushed temporary file in the same directory.
+fn write_atomic(path: &Path, body: &str) -> Result<()> {
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".{}.tmp", Uuid::new_v4()));
+    let tmp = path.with_file_name(tmp_name);
+
+    let write_and_replace = || -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    };
+    write_and_replace()
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+        .with_context(|| format!("write {}", path.display()))
 }
 
 fn node_contains_descendant(nodes: &[TreeNode], ancestor_id: Uuid, needle_id: Uuid) -> bool {
@@ -917,5 +1097,241 @@ mod tests {
 
         // Cannot move Prod into its own descendant
         assert!(!ws.move_node(prod_id, MoveTarget::Before(alpha_id)));
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("ghostdeck-test-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn config(&self) -> PathBuf {
+            self.0.join("connections.toml")
+        }
+
+        fn file_names(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&self.0)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn workspace_with_host(name: &str) -> Workspace {
+        let mut ws = Workspace::default();
+        ws.add_node(None, TreeNode::Host(HostNode::new(name, "10.0.0.1")));
+        ws
+    }
+
+    fn names(nodes: &[TreeNode]) -> Vec<&str> {
+        nodes.iter().map(TreeNode::name).collect()
+    }
+
+    #[test]
+    fn missing_config_loads_defaults_and_can_be_saved() {
+        let dir = TempDir::new();
+        let path = dir.0.join("GhostDeck").join("connections.toml");
+        let mut ws = Workspace::load_from(&path);
+        assert!(ws.load_error().is_none());
+        assert!(ws.nodes.is_empty());
+
+        ws.add_node(None, TreeNode::Host(HostNode::new("web", "10.0.0.1")));
+        ws.save_to(&path).unwrap();
+
+        let reloaded = Workspace::load_from(&path);
+        assert!(reloaded.load_error().is_none());
+        assert_eq!(names(&reloaded.nodes), ["web"]);
+        assert!(!backup_path(&path).exists());
+    }
+
+    #[test]
+    fn unusable_config_is_reported_and_never_overwritten() {
+        let cases: [&[u8]; 4] = [
+            b"version = 1\nnodes = [[[ broken",
+            b"version = \"not a number\"\n",
+            b"\xff\xfe not utf-8",
+            b"",
+        ];
+        for bytes in cases {
+            let dir = TempDir::new();
+            let path = dir.config();
+            std::fs::write(&path, bytes).unwrap();
+
+            let mut ws = Workspace::load_from(&path);
+            assert!(ws.load_error().is_some(), "{bytes:?}");
+            ws.add_node(None, TreeNode::Host(HostNode::new("web", "10.0.0.1")));
+            assert!(ws.save_to(&path).is_err(), "{bytes:?}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(dir.file_names(), ["connections.toml"]);
+        }
+    }
+
+    #[test]
+    fn read_failure_is_not_treated_as_missing() {
+        let dir = TempDir::new();
+        // Reading a directory fails with something other than NotFound on every platform.
+        std::fs::create_dir(dir.config()).unwrap();
+        let ws = Workspace::load_from(&dir.config());
+        assert!(ws.load_error().is_some());
+        assert!(ws.save_to(&dir.config()).is_err());
+        assert!(dir.config().is_dir());
+    }
+
+    #[test]
+    fn save_refuses_config_damaged_after_load() {
+        let dir = TempDir::new();
+        let path = dir.config();
+        workspace_with_host("web").save_to(&path).unwrap();
+        let ws = Workspace::load_from(&path);
+        assert!(ws.load_error().is_none());
+
+        std::fs::write(&path, "half [ edited").unwrap();
+        assert!(ws.save_to(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "half [ edited");
+        assert_eq!(dir.file_names(), ["connections.toml"]);
+    }
+
+    #[test]
+    fn save_replaces_config_and_backs_up_previous_version() {
+        let dir = TempDir::new();
+        let path = dir.config();
+        workspace_with_host("old").save_to(&path).unwrap();
+        let old_body = std::fs::read_to_string(&path).unwrap();
+        workspace_with_host("new").save_to(&path).unwrap();
+
+        assert_eq!(names(&Workspace::load_from(&path).nodes), ["new"]);
+        assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), old_body);
+        assert_eq!(dir.file_names(), ["connections.toml", "connections.toml.bak"]);
+
+        // The backup is offered if the main file is later damaged.
+        std::fs::write(&path, "").unwrap();
+        let ws = Workspace::load_from(&path);
+        assert!(ws.load_error().unwrap().contains("connections.toml.bak"));
+    }
+
+    #[test]
+    fn window_only_save_keeps_last_edit_backup() {
+        let dir = TempDir::new();
+        let path = dir.config();
+        workspace_with_host("old").save_to(&path).unwrap();
+        workspace_with_host("new").save_to(&path).unwrap();
+        let backup = std::fs::read_to_string(backup_path(&path)).unwrap();
+
+        let mut ws = Workspace::load_from(&path);
+        ws.window.x = Some(123.4);
+        ws.save_to(&path).unwrap();
+
+        assert_eq!(Workspace::load_from(&path).window.x, Some(123.4));
+        assert_eq!(std::fs::read_to_string(backup_path(&path)).unwrap(), backup);
+    }
+
+    #[test]
+    fn failed_backup_leaves_config_untouched() {
+        let dir = TempDir::new();
+        let path = dir.config();
+        workspace_with_host("old").save_to(&path).unwrap();
+        let old_body = std::fs::read_to_string(&path).unwrap();
+        // A non-empty directory can't be replaced by a file.
+        std::fs::create_dir(backup_path(&path)).unwrap();
+        std::fs::write(backup_path(&path).join("keep"), "x").unwrap();
+
+        assert!(workspace_with_host("new").save_to(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old_body);
+        assert_eq!(dir.file_names(), ["connections.toml", "connections.toml.bak"]);
+    }
+
+    /// Root > [first, Prod > [Db > [db1, db2], web], last], in custom order.
+    fn nested_workspace() -> (Workspace, Uuid, Uuid) {
+        let mut db = GroupNode::new("Db");
+        db.children.push(TreeNode::Host(HostNode::new("db1", "10.0.0.1")));
+        db.children.push(TreeNode::Host(HostNode::new("db2", "10.0.0.2")));
+        let mut prod = GroupNode::new("Prod");
+        let (prod_id, db_id) = (prod.id, db.id);
+        prod.children.push(TreeNode::Group(db));
+        prod.children.push(TreeNode::Host(HostNode::new("web", "10.0.0.3")));
+
+        let mut ws = Workspace::default();
+        ws.custom_order = true;
+        ws.nodes.push(TreeNode::Host(HostNode::new("first", "10.0.0.4")));
+        ws.nodes.push(TreeNode::Group(prod));
+        ws.nodes.push(TreeNode::Host(HostNode::new("last", "10.0.0.5")));
+        (ws, prod_id, db_id)
+    }
+
+    #[test]
+    fn delete_group_removes_nested_hosts_and_ignores_host_ids() {
+        let (mut ws, prod_id, _) = nested_workspace();
+        let first_id = ws.nodes[0].id();
+        assert!(ws.delete_group(first_id).is_none());
+        assert!(ws.delete_group(Uuid::new_v4()).is_none());
+        assert_eq!(ws.all_hosts().len(), 5);
+
+        let deleted = ws.delete_group(prod_id).unwrap();
+        assert_eq!(deleted.group.host_count(), 3);
+        assert_eq!(names(&ws.nodes), ["first", "last"]);
+    }
+
+    #[test]
+    fn restoring_group_keeps_intervening_edits() {
+        let (mut ws, prod_id, _) = nested_workspace();
+        let before = toml::to_string(&ws.nodes[1]).unwrap();
+        let (first_id, last_id) = (ws.nodes[0].id(), ws.nodes[2].id());
+        let deleted = ws.delete_group(prod_id).unwrap();
+
+        ws.find_host_mut(last_id).unwrap().name = "renamed".into();
+        ws.add_node(None, TreeNode::Host(HostNode::new("added", "10.0.0.6")));
+        assert!(ws.remove_node(first_id));
+        ws.terminal_font_size = 20.0;
+
+        ws.restore_group(deleted);
+        // "first" is gone, so the group anchors before its old next neighbour.
+        assert_eq!(names(&ws.nodes), ["Prod", "renamed", "added"]);
+        assert_eq!(toml::to_string(&ws.nodes[0]).unwrap(), before);
+        assert_eq!(ws.terminal_font_size, 20.0);
+    }
+
+    #[test]
+    fn restoring_nested_group_uses_edited_parent() {
+        let (mut ws, prod_id, db_id) = nested_workspace();
+        let deleted = ws.delete_group(db_id).unwrap();
+        let prod = ws.find_group_mut(prod_id).unwrap();
+        prod.name = "Production".into();
+        prod.settings.port = Some(2200);
+
+        ws.restore_group(deleted);
+        let prod = ws.find_group_mut(prod_id).unwrap();
+        assert_eq!(prod.name, "Production");
+        assert_eq!(prod.settings.port, Some(2200));
+        assert_eq!(names(&prod.children), ["Db", "web"]);
+    }
+
+    #[test]
+    fn restoring_group_survives_deleted_parent() {
+        // Undone newest first, both groups return to where they were.
+        let (mut ws, prod_id, db_id) = nested_workspace();
+        let db = ws.delete_group(db_id).unwrap();
+        let prod = ws.delete_group(prod_id).unwrap();
+        ws.restore_group(prod);
+        ws.restore_group(db);
+        assert_eq!(names(&ws.nodes), ["first", "Prod", "last"]);
+        assert_eq!(names(&ws.find_group_mut(prod_id).unwrap().children), ["Db", "web"]);
+
+        // With the parent gone for good, the hosts still come back, at the root.
+        let db = ws.delete_group(db_id).unwrap();
+        ws.delete_group(prod_id).unwrap();
+        ws.restore_group(db);
+        assert_eq!(names(&ws.nodes), ["first", "last", "Db"]);
+        assert_eq!(ws.all_hosts().len(), 4);
     }
 }

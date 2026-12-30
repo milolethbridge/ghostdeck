@@ -7,6 +7,7 @@ use std::sync::Arc;
 use egui::{Color32, Key, Margin, RichText, ScrollArea, Sense, Stroke, Vec2};
 use uuid::Uuid;
 
+use crate::model::config::DeletedGroup;
 use crate::model::ssh_config::{import_into_workspace, read_default_ssh_config};
 use crate::model::{
     EffectiveHostSettings, GroupNode, HostNode, MoveTarget, TreeNode, Workspace,
@@ -14,8 +15,9 @@ use crate::model::{
 use crate::ssh::{LOCAL_HOST_ID, SessionHandle, SessionStatus, SshManager, local_computer_name};
 use crate::ui::drawers::{DrawerUiState, show_sftp_drawer, show_tunnels_drawer};
 use crate::ui::modals::{
-    AuthPromptUiState, CommandPaletteState, NodeEditorState, PaletteAction, show_command_palette,
-    show_exit_confirm_modal, show_node_editor, show_session_prompts, show_theme_picker,
+    AuthPromptUiState, CommandPaletteState, NodeEditorOutcome, NodeEditorState, PaletteAction,
+    show_command_palette, show_delete_group_modal, show_exit_confirm_modal, show_node_editor,
+    show_session_prompts, show_theme_picker,
 };
 use crate::ui::panes::{PaneNode, SplitAxis, WorkspaceTab};
 use crate::ui::terminal_gpu::{self, SharedGlyphAtlas};
@@ -43,7 +45,11 @@ enum SidebarAction {
     EditGroup(Uuid),
     NewHostIn(Option<Uuid>),
     NewGroupIn(Option<Uuid>),
-    DeleteNode(Uuid),
+    DeleteHost(Uuid),
+    /// Ask first; the group is only deleted once the modal is confirmed.
+    ConfirmDeleteGroup(Uuid),
+    UndoDeleteGroup,
+    DismissUndo,
     ResetAlphabetical,
 }
 
@@ -89,6 +95,13 @@ pub struct GhostDeckApp {
     confirm_exit_open: bool,
     confirmed_exit: bool,
     toast: Option<(String, f64)>,
+    /// Config load/save problem, shown in a banner until a save succeeds or it is dismissed.
+    config_error: Option<String>,
+    /// The user already saw that the exit save failed, so the next close goes through.
+    exit_save_warned: bool,
+    confirm_delete_group: Option<Uuid>,
+    /// Groups deleted this session, most recent last.
+    deleted_groups: Vec<DeletedGroup>,
 }
 
 impl GhostDeckApp {
@@ -100,6 +113,7 @@ impl GhostDeckApp {
             terminal_gpu::init_gpu_renderer(rs);
         }
         let ssh = SshManager::new().expect("failed to initialize Tokio SSH runtime");
+        let config_error = workspace.load_error().map(load_error_message);
 
         Self {
             workspace,
@@ -123,6 +137,10 @@ impl GhostDeckApp {
             confirm_exit_open: false,
             confirmed_exit: false,
             toast: None,
+            config_error,
+            exit_save_warned: false,
+            confirm_delete_group: None,
+            deleted_groups: Vec::new(),
         }
     }
 
@@ -166,6 +184,59 @@ impl GhostDeckApp {
         });
     }
 
+    /// Save the workspace, showing any failure in the banner. Returns whether it was saved.
+    fn persist(&mut self) -> bool {
+        match self.workspace.save() {
+            Ok(()) => {
+                self.config_error = None;
+                self.exit_save_warned = false;
+                true
+            }
+            Err(e) => {
+                tracing::error!("could not save connections: {e:#}");
+                self.config_error = Some(match self.workspace.load_error() {
+                    Some(err) => load_error_message(err),
+                    None => format!("Your latest changes are not saved: {e:#}"),
+                });
+                false
+            }
+        }
+    }
+
+    /// Save before exiting. Returns `false` if the app should stay open to show a new failure.
+    fn save_for_exit(&mut self) -> bool {
+        // After a failed load the banner has said from the start that nothing will be saved.
+        if self.persist() || self.workspace.load_error().is_some() || self.exit_save_warned {
+            return true;
+        }
+        self.exit_save_warned = true;
+        if let Some(ref mut msg) = self.config_error {
+            msg.push_str("\nClose GhostDeck again to quit without saving.");
+        }
+        false
+    }
+
+    fn render_config_error(&mut self, ui: &mut egui::Ui) {
+        let Some(msg) = self.config_error.clone() else {
+            return;
+        };
+        egui::Panel::top("config_error_banner")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::bg_elevated())
+                    .stroke(Stroke::new(1.0, theme::status_red()))
+                    .inner_margin(Margin::symmetric(12, 8)),
+            )
+            .show(ui, |ui| {
+                ui.label(RichText::new(msg).size(13.0).color(theme::text_primary()));
+                ui.add_space(4.0);
+                if ui.button("Dismiss").clicked() {
+                    self.config_error = None;
+                    self.exit_save_warned = false;
+                }
+            });
+    }
+
     fn set_theme(&mut self, ctx: &egui::Context, id: theme::ThemeId) {
         self.workspace.theme = id;
         theme::apply_theme(ctx, id);
@@ -175,7 +246,7 @@ impl GhostDeckApp {
                 term.apply_palette(pal);
             }
         }
-        let _ = self.workspace.save();
+        self.persist();
         ctx.request_repaint();
     }
 
@@ -303,7 +374,7 @@ impl GhostDeckApp {
                 if !self.workspace.custom_order {
                     self.workspace.sort_alphabetical();
                 }
-                let _ = self.workspace.save();
+                self.persist();
                 self.set_toast(
                     ctx,
                     format!("Imported {added} new host(s) from ~/.ssh/config ({total} found)"),
@@ -350,15 +421,15 @@ impl GhostDeckApp {
         }
         if ctrl && ctx.input(|i| i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)) {
             self.workspace.terminal_font_size = (self.workspace.terminal_font_size + 1.0).min(24.0);
-            let _ = self.workspace.save();
+            self.persist();
         }
         if ctrl && ctx.input(|i| i.key_pressed(Key::Minus)) {
             self.workspace.terminal_font_size = (self.workspace.terminal_font_size - 1.0).max(11.0);
-            let _ = self.workspace.save();
+            self.persist();
         }
         if ctrl && ctx.input(|i| i.key_pressed(Key::Num0)) {
             self.workspace.terminal_font_size = 15.0;
-            let _ = self.workspace.save();
+            self.persist();
         }
     }
 
@@ -674,6 +745,31 @@ impl GhostDeckApp {
                     }
                 });
 
+                if let Some(deleted) = self.deleted_groups.last() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Deleted \"{}\" (hosts: {})",
+                            truncate_str(&deleted.group.name, 28),
+                            deleted.group.host_count()
+                        ))
+                        .size(12.0)
+                        .color(theme::text_secondary()),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("Undo")
+                            .on_hover_text("Restore this group; other changes are kept")
+                            .clicked()
+                        {
+                            action = Some(SidebarAction::UndoDeleteGroup);
+                        }
+                        if ui.button("Dismiss").clicked() {
+                            action = Some(SidebarAction::DismissUndo);
+                        }
+                    });
+                }
+
                 ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(4.0);
@@ -827,7 +923,7 @@ impl GhostDeckApp {
             } else {
                 if let Some(target) = drag.drop_target {
                     if self.workspace.move_node(drag_id, target) {
-                        let _ = self.workspace.save();
+                        self.persist();
                     }
                 }
                 self.dragging_node = None;
@@ -898,14 +994,27 @@ impl GhostDeckApp {
                     self.editor = Some(NodeEditorState::new_group(parent));
                     ctx.request_repaint();
                 }
-                SidebarAction::DeleteNode(id) => {
+                SidebarAction::DeleteHost(id) => {
                     self.workspace.remove_node(id);
-                    let _ = self.workspace.save();
+                    self.persist();
+                }
+                SidebarAction::ConfirmDeleteGroup(id) => {
+                    self.confirm_delete_group = Some(id);
+                    ctx.request_repaint();
+                }
+                SidebarAction::UndoDeleteGroup => {
+                    if let Some(deleted) = self.deleted_groups.pop() {
+                        self.workspace.restore_group(deleted);
+                        self.persist();
+                    }
+                }
+                SidebarAction::DismissUndo => {
+                    self.deleted_groups.pop();
                 }
                 SidebarAction::ResetAlphabetical => {
                     self.workspace.custom_order = false;
                     self.workspace.sort_alphabetical();
-                    let _ = self.workspace.save();
+                    self.persist();
                 }
             }
         }
@@ -1141,8 +1250,9 @@ impl eframe::App for GhostDeckApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.confirm_exit_open = true;
                 ctx.request_repaint();
-            } else {
-                let _ = self.workspace.save();
+            } else if !self.save_for_exit() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.request_repaint();
             }
         }
 
@@ -1157,10 +1267,12 @@ impl eframe::App for GhostDeckApp {
             || self.palette.open
             || self.theme_picker_open
             || self.editor.is_some()
+            || self.confirm_delete_group.is_some()
             || self.confirm_exit_open;
 
         // Render base workspace panels first so modals triggered by panel clicks appear on the same frame
         self.render_top_bar(ui);
+        self.render_config_error(ui);
         self.render_sidebar(ui);
         self.render_right_drawer(ui);
         self.render_center(ui, modal_open);
@@ -1193,10 +1305,33 @@ impl eframe::App for GhostDeckApp {
         }
 
         if let Some(mut editor) = self.editor.take() {
-            let should_close = show_node_editor(&ctx, &mut editor, &mut self.workspace);
-            if !should_close {
-                self.editor = Some(editor);
-            } else {
+            match show_node_editor(&ctx, &mut editor, &mut self.workspace) {
+                NodeEditorOutcome::Open => self.editor = Some(editor),
+                NodeEditorOutcome::Cancelled => ctx.request_repaint(),
+                NodeEditorOutcome::Applied => {
+                    self.persist();
+                    ctx.request_repaint();
+                }
+            }
+        }
+
+        if let Some(id) = self.confirm_delete_group {
+            let group = self
+                .workspace
+                .find_group_mut(id)
+                .map(|g| (g.name.clone(), g.host_count()));
+            let decision = match group {
+                Some((name, hosts)) => show_delete_group_modal(&ctx, &name, hosts),
+                None => Some(false),
+            };
+            if let Some(confirmed) = decision {
+                self.confirm_delete_group = None;
+                if confirmed {
+                    if let Some(deleted) = self.workspace.delete_group(id) {
+                        self.deleted_groups.push(deleted);
+                        self.persist();
+                    }
+                }
                 ctx.request_repaint();
             }
         }
@@ -1207,11 +1342,10 @@ impl eframe::App for GhostDeckApp {
                 self.confirm_exit_open = false;
             } else if let Some(confirm) = show_exit_confirm_modal(&ctx, &active) {
                 self.confirm_exit_open = false;
-                if confirm {
+                if confirm && self.save_for_exit() {
                     for sess in self.sessions.values() {
                         sess.disconnect();
                     }
-                    let _ = self.workspace.save();
                     self.confirmed_exit = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -1240,8 +1374,15 @@ impl eframe::App for GhostDeckApp {
     }
 
     fn on_exit(&mut self) {
-        let _ = self.workspace.save();
+        self.persist();
     }
+}
+
+fn load_error_message(err: &str) -> String {
+    format!(
+        "Your saved connections could not be loaded, so nothing will be saved this session. \
+         The file has not been changed. Repair it and restart GhostDeck.\n{err}"
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1918,10 +2059,10 @@ fn render_group_row(
         }
         ui.separator();
         if ui
-            .button(RichText::new("Delete Group").color(theme::status_red()))
+            .button(RichText::new("Delete Group...").color(theme::status_red()))
             .clicked()
         {
-            *action = Some(SidebarAction::DeleteNode(group.id));
+            *action = Some(SidebarAction::ConfirmDeleteGroup(group.id));
             ui.close();
         }
     });
@@ -2080,7 +2221,7 @@ fn render_host_row(
             .button(RichText::new("Delete Host").color(theme::status_red()))
             .clicked()
         {
-            *action = Some(SidebarAction::DeleteNode(host.id));
+            *action = Some(SidebarAction::DeleteHost(host.id));
             ui.close();
         }
     });
